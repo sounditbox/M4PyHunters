@@ -16,7 +16,7 @@ from app.core.config import get_settings, Settings
 from app.core.lifespan import lifespan
 from app.dependencies.db import SessionDep
 from app.models.products import Product
-from app.routers import product, product_attributes, auth, user
+from app.routers import product, product_attributes, auth, user, export
 from app.services.product import ProductNotFoundError, InvalidProductDataError
 from app.services.product_attributes import (
     ProductAttributesConflictError, ProductAttributesNotFoundError,
@@ -39,6 +39,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(product_attributes.router)
     application.include_router(auth.router)
     application.include_router(user.router)
+    application.include_router(export.router)
 
     @application.get("/health")
     def health(db: SessionDep):

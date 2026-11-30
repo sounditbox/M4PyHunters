@@ -1,0 +1,552 @@
+<!doctype html>
+<html lang="ru" class="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link href="https://super-dev-styles.github.io/website-assets/styles.css" rel="stylesheet">
+  <link href="https://super-dev-styles.github.io/website-assets/view.css" rel="stylesheet">
+  <link href="https://super-dev-styles.github.io/website-assets/slides.css" rel="stylesheet">
+  <script src="https://super-dev-styles.github.io/website-assets/slides.js" defer></script>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism.min.css" rel="stylesheet">
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css" rel="stylesheet">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js"></script>
+  <title>Лекция 11: RabbitMQ и экспорт товаров в JSON и CSV</title>
+</head>
+<body>
+<div class="content lecture-content post-content">
+  <db-content>
+    <h1>Лекция 11: RabbitMQ и экспорт товаров в JSON и CSV</h1>
+    <p>Разберём устройство очередей сообщений и работу RabbitMQ. Затем добавим в Products API одну задачу выгрузки каталога с параметром формата: JSON или CSV.</p>
+    <p>Примеры опираются на текущий SQLModel-проект, существующие JWT и роль admin. Здесь приведены изменения для последовательной реализации на занятии. Код приложения эта презентация сама не меняет.</p>
+    <hr>
+    <h2>Зачем приложению очередь</h2>
+<p>Пользователь запрашивает выгрузку каталога. На небольшом наборе товаров файл получится быстро. При росте каталога чтение БД и запись файла могут занять заметное время.</p>
+<p>API может принять заявку, а отдельный процесс выполнить работу позже. Очередь хранит заявки, пока обработчик занят или остановлен.</p>
+<p>В этой лекции результатом станет файл JSON или CSV. Для маленького каталога очередь служит учебным примером, а не обязательной оптимизацией.</p>
+    <hr>
+    <h2>Асинхронный код и фоновая работа</h2>
+<table>
+<tr><th>Механизм</th><th>Что происходит</th></tr>
+<tr><td><code>async def</code> и <code>await</code></td><td>Корутина может уступить управление во время ожидания. HTTP-запрос продолжает выполняться.</td></tr>
+<tr><td>FastAPI BackgroundTasks</td><td>Работа запускается после ответа в процессе API. Остановка процесса прерывает её.</td></tr>
+<tr><td>RabbitMQ и worker</td><td>Брокер хранит заявку. Отдельный процесс получает её и выполняет работу.</td></tr>
+</table>
+<p>Очередь позволяет отложить выполнение и распределить нагрузку. Время самой генерации файла от этого не сокращается.</p>
+<p><a href="https://fastapi.tiangolo.com/tutorial/background-tasks/#caveat">FastAPI: BackgroundTasks и отдельные процессы</a>.</p>
+    <hr>
+    <h2>Producer, broker и consumer</h2>
+<ul>
+<li><b>Producer</b> создаёт и публикует сообщение. У нас эту роль выполняет FastAPI.</li>
+<li><b>Broker</b> принимает сообщения и хранит их в очередях. Мы используем RabbitMQ.</li>
+<li><b>Consumer</b> получает сообщения и выполняет работу. Его процесс часто называют worker.</li>
+</ul>
+<p>API и worker обмениваются JSON-сообщениями. Они могут работать на одном компьютере или на разных серверах.</p>
+<p>Заявка описывает команду <code>export_products</code>: «выгрузи товары с такими параметрами».</p>
+    <hr>
+    <h2>RabbitMQ и AMQP</h2>
+<p><b>RabbitMQ</b> является отдельным сервером сообщений. Он работает независимо от FastAPI и Python-worker.</p>
+<p><b>AMQP 0-9-1</b> задаёт протокол взаимодействия с брокером. Библиотека <code>aio-pika</code> предоставляет Python API поверх этого протокола.</p>
+<p>Мы запускаем RabbitMQ в Docker. FastAPI и worker подключаются к порту <code>5672</code>. Management UI работает отдельно на порту <code>15672</code>.</p>
+<p><a href="https://www.rabbitmq.com/tutorials/tutorial-one-python">RabbitMQ: первый producer и consumer</a>.</p>
+    <hr>
+    <h2>Exchange и queue</h2>
+<p>Producer отправляет сообщение в <b>exchange</b>. Обменник выбирает очереди по правилам маршрутизации.</p>
+<p><b>Queue</b> хранит сообщения до обработки. <b>Binding</b> связывает очередь с обменником, а <b>routing key</b> участвует в выборе маршрута.</p>
+<img data-max-width="800" src="https://cdn.javarush.com/images/article/76a85e26-c43c-4073-bd03-afc00b6e1942/800.jpeg" alt="Обменник маршрутизирует сообщения в очереди RabbitMQ">
+<p><a href="https://www.rabbitmq.com/docs/exchanges">RabbitMQ: Exchanges</a>.</p>
+    <hr>
+    <h2>Типы обменников</h2>
+<table>
+<tr><th>Тип</th><th>Маршрутизация</th><th>Пример</th></tr>
+<tr><td>Direct</td><td>Точное совпадение routing key и binding key</td><td><code>products.export</code></td></tr>
+<tr><td>Fanout</td><td>Копия во все привязанные очереди</td><td>Событие для независимых подписчиков</td></tr>
+<tr><td>Topic</td><td>Совпадение с шаблоном: * заменяет одно слово, # заменяет ноль или больше слов</td><td><code>products.*</code></td></tr>
+<tr><td>Headers</td><td>Совпадение значений заголовков</td><td>Маршрут по набору атрибутов</td></tr>
+</table>
+<p>В нашей задаче достаточно default exchange. Это встроенный direct-обменник с пустым именем. Он автоматически связан с каждой очередью по её имени.</p>
+    <hr>
+    <h2>Одна очередь и несколько workers</h2>
+<p>Два workers, которые читают одну очередь, распределяют заявки между собой. Отдельную задачу обычно получает один из них.</p>
+<p>Для независимой обработки одного события разными подписчиками создают разные очереди и связывают их с обменником.</p>
+<p><code>prefetch_count=1</code> ограничит число неподтверждённых сообщений consumer. Занятый worker не заберёт большой запас заявок.</p>
+<p>В примере достаточно одной очереди <code>product_exports</code> для обоих форматов.</p>
+    <hr>
+    <h2>Соединение и канал</h2>
+<p><b>Connection</b> является сетевым соединением с RabbitMQ. Внутри него приложение открывает логические <b>channels</b>.</p>
+<p>Через канал объявляют очередь, публикуют сообщения и подтверждают обработку. Открывать новое соединение для каждой заявки обычно слишком затратно.</p>
+<p>API откроет соединение на время lifespan. Worker откроет собственное соединение на время своего процесса.</p>
+<p><code>connect_robust()</code> помогает восстановить соединение и объявленные очереди после обрыва. Код обработки всё равно должен учитывать ошибки публикации и повторную доставку.</p>
+    <hr>
+    <h2>Ready, Unacked и ACK</h2>
+<table>
+<tr><th>Состояние</th><th>Что происходит с заявкой</th></tr>
+<tr><td>Ready</td><td>Заявка находится в очереди и ждёт consumer</td></tr>
+<tr><td>Unacked</td><td>Consumer получил заявку, но ещё не подтвердил обработку</td></tr>
+<tr><td>ACK</td><td>Consumer подтвердил успех. Брокер может удалить сообщение</td></tr>
+<tr><td>Reject с requeue</td><td>Consumer возвращает сообщение в очередь</td></tr>
+</table>
+<p>Если соединение consumer исчезло до ACK, RabbitMQ может доставить сообщение повторно. Поэтому ACK отправляем после создания готового файла.</p>
+    <hr>
+    <h2>Подтверждение публикации</h2>
+<p><b>Publisher confirm</b> сообщает producer, что брокер принял публикацию. <b>Consumer ACK</b> сообщает брокеру, что worker завершил обработку. Это разные этапы.</p>
+<p>API вернёт <code>202 Accepted</code> после подтверждения публикации. Это ещё не обещание готового файла.</p>
+<p><code>mandatory=True</code> вместе с <code>on_return_raises=True</code> позволяет обнаружить публикацию без подходящей очереди.</p>
+<p>Если подтверждение не пришло до таймаута, результат неопределён: брокер мог принять сообщение. Повтор запроса способен создать вторую заявку.</p>
+<p><a href="https://www.rabbitmq.com/docs/confirms">RabbitMQ: Consumer Acknowledgements and Publisher Confirms</a>.</p>
+    <hr>
+    <h2>Хранение и повторная обработка</h2>
+<ul>
+<li><code>durable=True</code> сохраняет определение очереди после перезапуска брокера.</li>
+<li><code>PERSISTENT</code> задаёт сохраняемый режим сообщения. Producer также ждёт подтверждения брокера.</li>
+<li>Bind mount сохраняет данные RabbitMQ в папке проекта <code>data/rabbitmq/</code>. Пересоздание контейнера и <code>docker compose down --volumes</code> не удаляют эту папку.</li>
+<li>Сбой после записи файла, но до ACK, допускает повторное выполнение.</li>
+</ul>
+<p>Будем сохранять результат под именем <code>&lt;export_id&gt;.&lt;format&gt;</code>. При повторной обработке проверим наличие готового файла.</p>
+<p>Это простая защита для учебного примера. Exactly-once и защиту от всех конкурентных повторов она не обеспечивает.</p>
+<p><a href="https://www.rabbitmq.com/docs/reliability">RabbitMQ: Reliability Guide</a>.</p>
+    <hr>
+    <h2>Задача Products API</h2>
+<p>Администратор запрашивает выгрузку товаров в JSON или CSV. Необязательный фильтр <code>category</code> ограничивает выборку.</p><pre class="language-text"><code>POST /products/exports
+
+{&quot;format&quot;: &quot;json&quot;, &quot;category&quot;: &quot;electronics&quot;}
+</code></pre><p>Одна задача <code>export_products</code> получает аргумент <code>format</code>. Общая часть читает товары, а две функции записывают разные форматы.</p>
+<p>Экспортируем одинаковые поля: <code>id</code>, <code>name</code>, <code>category</code>, <code>price</code>, <code>stock_count</code>. Данные берём из SQL на момент обработки, без MongoDB и Redis.</p>
+    <hr>
+    <h2>Результат, который можно проверить</h2>
+<ol>
+<li>API возвращает ID заявки и имя будущего файла.</li>
+<li>При остановленном worker заявка остаётся в RabbitMQ.</li>
+<li>Worker читает товары и создаёт <code>exports/&lt;id&gt;.json</code> или <code>.csv</code>.</li>
+<li>После записи worker отправляет ACK.</li>
+</ol>
+<p>Файл открываем из папки проекта. Отдельный endpoint скачивания и хранение статусов оставим следующими расширениями.</p>
+    <hr>
+    <h2>Файлы реализации</h2>
+<pre class="language-text"><code>app/
+  core/rabbitmq.py       # соединение, очередь и публикация
+  schemas/export.py     # HTTP-запрос, сообщение и ответ
+  services/export.py    # чтение SQL, запись JSON и CSV
+  routers/export.py     # endpoint администратора
+  workers/export.py     # отдельный consumer
+
+# Дополняем Settings, core/lifespan.py и фабрику create_app().
+</code></pre><p>Далее приведён код для последовательного добавления в текущий проект. Все части с одинаковым путём файла объединяем по порядку.</p>
+    <hr>
+    <h2>RabbitMQ в существующем Compose</h2>
+<p>В секцию <code>services:</code> добавляем сервис:</p><pre class="language-yaml"><code>rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: products
+      RABBITMQ_DEFAULT_PASS: products
+    ports:
+      - &quot;5672:5672&quot;
+      - &quot;15672:15672&quot;
+    volumes:
+      - ./data/rabbitmq:/var/lib/rabbitmq/mnesia
+    healthcheck:
+      test: [&quot;CMD&quot;, &quot;rabbitmq-diagnostics&quot;, &quot;-q&quot;, &quot;ping&quot;]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+</code></pre><p>Это bind mount: папка <code>data/rabbitmq/</code> в проекте соответствует каталогу данных брокера <code>/var/lib/rabbitmq/mnesia</code>. Docker создаст её при первом запуске. Добавляем <code>data/rabbitmq/</code> в <code>.gitignore</code>. Отдельный именованный том для RabbitMQ не нужен.</p>
+    <hr>
+    <h2>Установка и Settings</h2>
+<pre class="language-powershell"><code>uv add &quot;aio-pika&gt;=9.5,&lt;10&quot;
+</code></pre><p>В существующий <code>Settings</code> добавляем:</p><pre class="language-python"><code>rabbitmq_url: str | None = None
+</code></pre><p>В <code>.env.example</code> и локальный <code>.env</code> добавляем:</p><pre class="language-dotenv"><code>RABBITMQ_URL=amqp://products:products@127.0.0.1:5672/
+</code></pre><p>API и worker работают на компьютере и используют <code>127.0.0.1</code>. Для процессов внутри Compose адресом брокера будет <code>rabbitmq</code>.</p>
+<p>Без URL остальное API запускается, а экспорт отвечает 503. Если URL задан, брокер должен быть доступен при старте. Worker требует настроенный URL.</p>
+    <hr>
+    <h2>Формат и фильтр выгрузки</h2>
+<p><code>app/schemas/export.py</code></p><pre class="language-python" data-file="app/schemas/export.py"><code>from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ExportRequest(BaseModel):
+    model_config = ConfigDict(extra=&quot;forbid&quot;)
+
+    format: Literal[&quot;json&quot;, &quot;csv&quot;]
+    category: str | None = Field(
+        default=None, min_length=2, max_length=40,
+        pattern=r&quot;^[a-z0-9-]+$&quot;,
+    )
+</code></pre><p>Формат обязателен. Неизвестный формат даёт 422. Категорию передаём в нижнем регистре, как она хранится в текущем проекте.</p>
+    <hr>
+    <h2>Сообщение и HTTP-ответ</h2>
+<p><code>app/schemas/export.py</code></p><pre class="language-python" data-file="app/schemas/export.py"><code>class ExportJob(ExportRequest):
+    export_id: UUID
+
+
+class ExportAccepted(BaseModel):
+    export_id: UUID
+    filename: str
+    status: Literal[&quot;queued&quot;] = &quot;queued&quot;
+</code></pre><p>API сам создаёт UUID. Worker проверяет тот же контракт сообщения. Параметры выборки занимают мало места, каталог остаётся в SQL.</p>
+    <hr>
+    <h2>Пример сообщения в очереди</h2>
+<pre class="language-json"><code>{
+  &quot;export_id&quot;: &quot;7bc34e65-e752-449f-a859-cc62e54c3b2f&quot;,
+  &quot;format&quot;: &quot;csv&quot;,
+  &quot;category&quot;: &quot;electronics&quot;
+}
+</code></pre><p>Имя очереди определяет операцию, поэтому отдельное поле с именем задачи пока не нужно. Для JSON меняется только <code>format</code>.</p>
+    <hr>
+    <h2>Клиент RabbitMQ</h2>
+<p><code>app/core/rabbitmq.py</code></p><pre class="language-python" data-file="app/core/rabbitmq.py"><code>import asyncio
+from contextlib import asynccontextmanager
+
+import aio_pika
+from aio_pika.exceptions import AMQPException, ChannelInvalidStateError
+
+from app.schemas.export import ExportJob
+
+EXPORT_QUEUE = &quot;product_exports&quot;
+BROKER_TIMEOUT = 3
+
+
+class ExportPublishError(Exception):
+    pass
+</code></pre><p>API и worker используют одно имя очереди. Таймаут ограничивает ожидание публикации.</p>
+    <hr>
+    <h2>Соединение и объявление очереди</h2>
+<p><code>app/core/rabbitmq.py</code></p><pre class="language-python" data-file="app/core/rabbitmq.py"><code>@asynccontextmanager
+async def open_export_channel(url: str):
+    connection = await aio_pika.connect_robust(url, timeout=BROKER_TIMEOUT)
+    async with connection:
+        channel = await connection.channel(
+            publisher_confirms=True, on_return_raises=True,
+        )
+        await channel.declare_queue(
+            EXPORT_QUEUE, durable=True, timeout=BROKER_TIMEOUT,
+        )
+        yield channel
+</code></pre><p>Одинаковое объявление очереди выполняют API и worker. Порядок их запуска не влияет на наличие очереди. Выход из контекста закрывает соединение.</p>
+    <hr>
+    <h2>Публикация заявки</h2>
+<p><code>app/core/rabbitmq.py</code></p><pre class="language-python" data-file="app/core/rabbitmq.py"><code>async def publish_export(channel, job: ExportJob) -&gt; None:
+    if channel is None:
+        raise ExportPublishError(&quot;RabbitMQ is not configured&quot;)
+    message = aio_pika.Message(
+        body=job.model_dump_json().encode(&quot;utf-8&quot;),
+        content_type=&quot;application/json&quot;,
+        delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
+        message_id=str(job.export_id),
+    )
+    try:
+        async with asyncio.timeout(BROKER_TIMEOUT):
+            await channel.default_exchange.publish(
+                message, routing_key=EXPORT_QUEUE,
+                mandatory=True, timeout=BROKER_TIMEOUT,
+            )
+    except (AMQPException, ChannelInvalidStateError, OSError, TimeoutError) as exc:
+        raise ExportPublishError from exc
+</code></pre><p>Публикуем через default exchange по имени очереди. Общий таймаут также ограничивает ожидание восстановления соединения.</p><p><a href="https://docs.aio-pika.com/apidoc.html">aio-pika: API Reference</a>.</p>
+    <hr>
+    <h2>RabbitMQ в основном lifespan</h2>
+<p>Все подключения остаются в <code>app/core/lifespan.py</code>. Добавляем импорт <code>open_export_channel</code> из <code>app.core.rabbitmq</code>.</p>
+<p>После существующей инициализации SQL, MongoDB и Redis открываем канал RabbitMQ через знакомый <code>async with</code>:</p><pre class="language-python"><code>app.state.export_channel = None
+try:
+    # Здесь остаются seed_users, подключение MongoDB и Redis.
+    if settings.rabbitmq_url is None:
+        yield
+    else:
+        async with open_export_channel(settings.rabbitmq_url) as channel:
+            app.state.export_channel = channel
+            yield
+finally:
+    app.state.export_channel = None
+    # Здесь остаётся закрытие Redis, MongoDB и SQL Engine.
+</code></pre><p>Без URL приложение запускается с отключённым экспортом. При заданном URL канал доступен обработчику во время <code>yield</code>, а выход из <code>async with</code> закрывает соединение RabbitMQ.</p>
+    <hr>
+    <h2>Закрытие MongoDB, Redis и RabbitMQ</h2>
+<p>RabbitMQ закрывает свой контекст. Остальные ресурсы освобождает прежний блок <code>finally</code> основного lifespan:</p><pre class="language-python"><code>finally:
+    app.state.export_channel = None
+    try:
+        if redis_client is not None:
+            await redis_client.aclose()
+    finally:
+        try:
+            if mongo_client is not None:
+                await mongo_client.close()
+        finally:
+            engine.dispose()
+            logger.info(&quot;App shutting down...&quot;)
+</code></pre><p>Перед <code>try</code> переменные <code>mongo_client</code> и <code>redis_client</code> инициализируем значением <code>None</code>, как раньше. Вложенные <code>finally</code> нужны, чтобы ошибка закрытия Redis не помешала закрыть MongoDB и SQL Engine.</p>
+    <hr>
+    <h2>Изменения фабрики приложения</h2>
+<p>В <code>app/main.py</code> импортируем роутер экспорта. Фабрика продолжает использовать основной <code>lifespan</code>:</p><pre class="language-python"><code>from app.routers import export
+
+# В существующем вызове FastAPI(...):
+lifespan=lifespan,
+
+# После создания application, рядом с другими роутерами:
+application.include_router(export.router)
+</code></pre><p>Другие параметры FastAPI, <code>application.state.settings</code> и обработчики ошибок сохраняем. Все подключения управляются одной функцией в <code>app/core/lifespan.py</code>.</p>
+    <hr>
+    <h2>Роутер экспорта</h2>
+<p><code>app/routers/export.py</code></p><pre class="language-python" data-file="app/routers/export.py"><code>from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException, Request
+
+from app.core.rabbitmq import ExportPublishError, publish_export
+from app.dependencies.auth import AdminUserDep
+from app.schemas.export import ExportAccepted, ExportJob, ExportRequest
+
+router = APIRouter(prefix=&quot;/products&quot;, tags=[&quot;Exports&quot;])
+</code></pre><p>Используем существующую проверку роли администратора. Новый endpoint не загружает каталог и не обращается к MongoDB.</p>
+    <hr>
+    <h2>POST /products/exports</h2>
+<p><code>app/routers/export.py</code></p><pre class="language-python" data-file="app/routers/export.py"><code>@router.post(&quot;/exports&quot;, response_model=ExportAccepted, status_code=202)
+async def request_export(
+    data: ExportRequest, request: Request, _admin: AdminUserDep,
+) -&gt; ExportAccepted:
+    job = ExportJob(export_id=uuid4(), **data.model_dump())
+    try:
+        await publish_export(request.app.state.export_channel, job)
+    except ExportPublishError:
+        raise HTTPException(
+            status_code=503,
+            detail=&quot;Не удалось подтвердить публикацию заявки&quot;,
+        ) from None
+    return ExportAccepted(
+        export_id=job.export_id,
+        filename=f&quot;{job.export_id}.{job.format}&quot;,
+    )
+</code></pre><p>503 сообщает об отсутствии подтверждения. Ответ 202 содержит имя будущего файла. Поле <code>queued</code> описывает приём заявки, а не текущее состояние worker.</p>
+    <hr>
+    <h2>Общая часть экспорта</h2>
+<p><code>app/services/export.py</code></p><pre class="language-python" data-file="app/services/export.py"><code>import csv
+import json
+from pathlib import Path
+from uuid import uuid4
+
+from sqlmodel import Session, select
+
+from app.models.products import Product
+from app.schemas.export import ExportJob
+
+FIELDS = [&quot;id&quot;, &quot;name&quot;, &quot;category&quot;, &quot;price&quot;, &quot;stock_count&quot;]
+EXPORT_DIR = Path(&quot;exports&quot;)
+</code></pre><p>Оба формата содержат одинаковые поля. Каталог для примера помещается в память. Потоковую выгрузку больших таблиц можно добавить позже.</p>
+    <hr>
+    <h2>Чтение товаров из SQL</h2>
+<p><code>app/services/export.py</code></p><pre class="language-python" data-file="app/services/export.py"><code>def load_products(engine, category: str | None) -&gt; list[dict]:
+    statement = select(Product).order_by(Product.id)
+    if category is not None:
+        statement = statement.where(Product.category == category)
+    with Session(engine) as db:
+        products = db.exec(statement).all()
+        return [
+            {field: getattr(product, field) for field in FIELDS}
+            for product in products
+        ]
+</code></pre><p>Worker создаёт собственную Session. При отсутствии фильтра выгружает весь каталог, включая недоступные товары. Ограничение <code>limit</code> из endpoint списка здесь не применяется.</p>
+    <hr>
+    <h2>Запись JSON</h2>
+<p><code>app/services/export.py</code></p><pre class="language-python" data-file="app/services/export.py"><code>def write_json(path: Path, rows: list[dict]) -&gt; None:
+    with path.open(&quot;w&quot;, encoding=&quot;utf-8&quot;) as file:
+        json.dump(rows, file, ensure_ascii=False, indent=2)
+</code></pre><p>В файле получится JSON-массив товаров. <code>ensure_ascii=False</code> сохраняет читаемые названия с кириллицей. Пустая выборка создаст <code>[]</code>.</p>
+    <hr>
+    <h2>Запись CSV</h2>
+<p><code>app/services/export.py</code></p><pre class="language-python" data-file="app/services/export.py"><code>def write_csv(path: Path, rows: list[dict]) -&gt; None:
+    with path.open(&quot;w&quot;, encoding=&quot;utf-8-sig&quot;, newline=&quot;&quot;) as file:
+        writer = csv.DictWriter(file, fieldnames=FIELDS)
+        writer.writeheader()
+        writer.writerows(rows)
+</code></pre><p>CSV содержит заголовок даже для пустой выборки. <code>newline=""</code> нужен для корректной работы модуля csv, а UTF-8 с BOM помогает табличным редакторам распознать кириллицу.</p>
+    <hr>
+    <h2>Одна задача с аргументом format</h2>
+<p><code>app/services/export.py</code></p><pre class="language-python" data-file="app/services/export.py"><code>def export_products(job: ExportJob, engine) -&gt; Path:
+    EXPORT_DIR.mkdir(parents=True, exist_ok=True)
+    path = EXPORT_DIR / f&quot;{job.export_id}.{job.format}&quot;
+    if path.exists():
+        return path
+
+    rows = load_products(engine, job.category)
+    writers = {&quot;json&quot;: write_json, &quot;csv&quot;: write_csv}
+    temporary = path.with_name(f&quot;.{job.export_id}-{uuid4().hex}.tmp&quot;)
+    try:
+        writers[job.format](temporary, rows)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return path
+</code></pre><p>Сначала записываем временный файл, затем заменяем итоговый. Незавершённая запись не выглядит как готовый результат. Повтор с тем же ID после успешной записи вернёт существующий файл.</p>
+    <hr>
+    <h2>Worker как отдельный Python-процесс</h2>
+<p><code>app/workers/export.py</code></p><pre class="language-python" data-file="app/workers/export.py"><code>import asyncio
+
+from pydantic import ValidationError
+
+from app.core.config import get_settings
+from app.core.rabbitmq import EXPORT_QUEUE, open_export_channel
+from app.db.database import create_database_engine
+from app.schemas.export import ExportJob
+from app.services.export import export_products
+</code></pre><p>Создаём также пустой <code>app/workers/__init__.py</code>. Worker не импортирует <code>app.main</code> и не запускает сервер FastAPI.</p>
+    <hr>
+    <h2>Обработка одной заявки</h2>
+<p><code>app/workers/export.py</code></p><pre class="language-python" data-file="app/workers/export.py"><code>async def process_export(message, engine) -&gt; None:
+    try:
+        job = ExportJob.model_validate_json(message.body)
+    except ValidationError:
+        print(&quot;Некорректная заявка:&quot;, message.message_id, flush=True)
+        await message.reject(requeue=False)
+        return
+
+    async with message.process(requeue=True):
+        path = await asyncio.to_thread(export_products, job, engine)
+        print(&quot;Готова выгрузка:&quot;, path.resolve(), flush=True)
+</code></pre><p>Синхронные SQL и запись файла выполняются в потоке через <code>asyncio.to_thread()</code>. Event loop продолжает обслуживать соединение RabbitMQ. ACK уходит после успешного выхода из контекста.</p>
+    <hr>
+    <h2>Цикл consumer</h2>
+<p><code>app/workers/export.py</code></p><pre class="language-python" data-file="app/workers/export.py"><code>async def main() -&gt; None:
+    settings = get_settings()
+    if settings.rabbitmq_url is None:
+        raise SystemExit(&quot;Set RABBITMQ_URL before starting the export worker&quot;)
+    engine = create_database_engine(settings.database_url)
+    try:
+        async with open_export_channel(settings.rabbitmq_url) as channel:
+            await channel.set_qos(prefetch_count=1)
+            queue = await channel.get_queue(EXPORT_QUEUE)
+            print(&quot;Ожидаю заявки:&quot;, EXPORT_QUEUE, flush=True)
+            async with queue.iterator() as messages:
+                async for message in messages:
+                    await process_export(message, engine)
+    finally:
+        engine.dispose()
+</code></pre><p>Worker обрабатывает сообщения последовательно и освобождает SQL Engine при завершении. Несколько процессов могут читать одну очередь.</p>
+    <hr>
+    <h2>Точка входа worker</h2>
+<p><code>app/workers/export.py</code></p><pre class="language-python" data-file="app/workers/export.py"><code>if __name__ == &quot;__main__&quot;:
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+</code></pre><p>При ошибке SQL или записи файла контекст вернёт сообщение в очередь, а worker завершится с ошибкой. Причину исправляем и запускаем его снова.</p>
+    <hr>
+    <h2>Невалидная заявка и ошибка выполнения</h2>
+<table>
+<tr><th>Ситуация</th><th>Поведение примера</th></tr>
+<tr><td>Невалидный JSON или неизвестный формат</td><td>Reject без requeue. Worker продолжает работу</td></tr>
+<tr><td>Ошибка SQL или записи файла</td><td>Requeue. Worker завершается с ошибкой</td></tr>
+<tr><td>Готовый файл с этим ID уже существует</td><td>Worker использует его и подтверждает сообщение</td></tr>
+</table>
+<p>В этой версии DLQ ещё нет: reject без requeue удаляет сообщение. Это явная учебная политика. Retry, задержки повторов и DLQ рассмотрим в следующих лекциях.</p>
+<p>Значение <code>requeue</code> задаём явно: у <code>message.process()</code> по умолчанию оно равно <code>False</code>.</p>
+    <hr>
+    <h2>Запуск инфраструктуры и API</h2>
+<pre class="language-powershell"><code>docker compose up -d --wait postgres mongo redis rabbitmq
+uv run alembic upgrade head
+uv run uvicorn app.main:app --reload
+</code></pre><p>Откройте Swagger: <a href="http://127.0.0.1:8000/docs">http://127.0.0.1:8000/docs</a>. Авторизуйтесь существующим admin и убедитесь, что в каталоге есть товары.</p>
+<p>Management UI: <a href="http://127.0.0.1:15672">http://127.0.0.1:15672</a>, логин и пароль <code>products</code>.</p>
+<p>Команды выполняем из корня проекта. В <code>.gitignore</code> добавляем строку <code>exports/</code>.</p>
+    <hr>
+    <h2>Проверка JSON и CSV</h2>
+<p>В Swagger вызовите <code>POST /products/exports</code> дважды:</p><pre class="language-json"><code>{&quot;format&quot;: &quot;json&quot;, &quot;category&quot;: &quot;electronics&quot;}
+
+{&quot;format&quot;: &quot;csv&quot;, &quot;category&quot;: &quot;electronics&quot;}
+</code></pre><p>Для выгрузки всех категорий достаточно <code>{"format": "json"}</code>. Каждый HTTP-запрос получает отдельный ID.</p><pre class="language-json"><code>{
+  &quot;export_id&quot;: &quot;7bc34e65-e752-449f-a859-cc62e54c3b2f&quot;,
+  &quot;filename&quot;: &quot;7bc34e65-e752-449f-a859-cc62e54c3b2f.csv&quot;,
+  &quot;status&quot;: &quot;queued&quot;
+}
+</code></pre><p>При остановленном worker файлы пока не появятся. В очереди <code>product_exports</code> будет видно две Ready-заявки.</p>
+    <hr>
+    <h2>Запуск worker и готовые файлы</h2>
+<p>Во втором терминале, также из корня проекта:</p><pre class="language-powershell"><code>uv run python -m app.workers.export
+</code></pre><p>После обработки проверьте папку:</p><pre class="language-powershell"><code>Get-ChildItem exports
+Get-Content exports/&lt;export_id&gt;.json -Encoding utf8
+Get-Content exports/&lt;export_id&gt;.csv -Encoding utf8
+</code></pre><p>В командах подставьте реальные ID из ответов. JSON откройте в редакторе, CSV в редакторе или табличной программе. Заголовки и значения должны соответствовать выбранной категории.</p>
+    <hr>
+    <h2>RabbitMQ Management UI</h2>
+<p>В образе <code>rabbitmq:4.1-management-alpine</code> веб-интерфейс уже включён. Отдельный сервис для него не нужен.</p>
+<ol>
+<li>Откройте <a href="http://127.0.0.1:15672">http://127.0.0.1:15672</a>.</li>
+<li>Войдите с логином <code>products</code> и паролем <code>products</code> из Compose.</li>
+<li>Откройте вкладку <b>Queues and Streams</b>.</li>
+<li>Выберите очередь <code>product_exports</code> в virtual host <code>/</code>.</li>
+</ol>
+<p>Если очередь ещё не появилась, запустите API или worker: они объявляют её при подключении.</p>
+<p><a href="https://www.rabbitmq.com/docs/management">RabbitMQ: Management Plugin</a>.</p>
+    <hr>
+    <h2>Показатели очереди выгрузок</h2>
+<table>
+<tr><th>Поле в интерфейсе</th><th>Как читать в нашем примере</th></tr>
+<tr><td>Ready</td><td>Заявки ждут свободного worker</td></tr>
+<tr><td>Unacked</td><td>Worker получил заявки и ещё не отправил ACK</td></tr>
+<tr><td>Total</td><td>Сумма Ready и Unacked</td></tr>
+<tr><td>Consumers</td><td>Число подписок consumer на эту очередь. У нас одна на процесс worker</td></tr>
+</table>
+<p>Графики показывают скорость публикации, доставки и подтверждения сообщений. Счётчики обновляются периодически, поэтому интерфейс может показывать изменения с небольшой задержкой.</p>
+    <hr>
+    <h2>Содержимое заявки через Get messages</h2>
+<p>Для учебной проверки остановите worker и отправьте одну заявку на экспорт. На странице очереди раскройте секцию <b>Get messages</b>.</p>
+<ol>
+<li>Укажите одно сообщение.</li>
+<li>Для <b>Ack mode</b> выберите режим с <code>requeue true</code>, чтобы вернуть сообщение в очередь.</li>
+<li>Нажмите <b>Get Message(s)</b> и посмотрите JSON в Payload, а также свойство <code>message_id</code>.</li>
+</ol>
+<p>Сопоставьте <code>export_id</code>, формат и категорию с запросом из Swagger. Затем запустите worker.</p>
+<p>Этот инструмент действительно забирает сообщение. Режим с requeue возвращает его и может изменить порядок доставки. Режим без requeue удалит заявку из очереди.</p>
+<p><a href="https://www.rabbitmq.com/docs/http-api-reference#post--api-queues-vhost-name-get">RabbitMQ: получение сообщений через Management HTTP API</a>.</p>
+    <hr>
+    <h2>Очередь сообщений и история задач</h2>
+<p>После ACK сообщение исчезает из очереди. Пустая очередь сама по себе не доказывает, что нужный файл готов: сообщение также могли отклонить или удалить вручную.</p>
+<table>
+<tr><th>Инструмент</th><th>Что смотрим</th></tr>
+<tr><td>RabbitMQ Management UI</td><td>Очередь, сообщения до подтверждения и подключения consumers</td></tr>
+<tr><td>Лог worker и папка exports</td><td>Завершение нашей выгрузки и готовый файл</td></tr>
+<tr><td>Flower в следующей лекции</td><td>Workers и задачи Celery</td></tr>
+</table>
+<p>Flower работает с Celery. Текущие сообщения aio-pika он не превращает в список задач. Для собственного экрана со статусами выгрузок понадобится хранить их состояние в приложении.</p>
+<p><a href="https://flower.readthedocs.io/en/latest/">Flower: мониторинг Celery</a>.</p>
+    <hr>
+    <h2>Наблюдение за очередью</h2>
+<ol>
+<li>Остановите worker сочетанием Ctrl+C.</li>
+<li>Отправьте две заявки с разными форматами. API вернёт 202.</li>
+<li>Откройте <b>Queues and Streams</b>, затем <code>product_exports</code>. Проверьте: Ready = 2, Unacked = 0, Consumers = 0.</li>
+<li>Запустите worker и дождитесь создания файлов.</li>
+<li>Проверьте: Consumers = 1, а после обработки Ready = 0 и Unacked = 0. Сопоставьте ID в логах и имена файлов.</li>
+</ol>
+<p>Маленькие выгрузки выполняются быстро: состояние Unacked можно не успеть увидеть. Для наблюдения допустимо временно добавить <code>time.sleep(5)</code> в синхронную <code>export_products()</code>, затем убрать задержку.</p>
+    <hr>
+    <h2>Проверки контракта и отказов</h2>
+<ul>
+<li>Запрос без JWT должен дать 401, обычный пользователь получит 403.</li>
+<li><code>{"format": "pdf"}</code> должен дать 422.</li>
+<li>Для пустой категории JSON содержит <code>[]</code>, CSV содержит только заголовок.</li>
+<li>При остановленном worker заявки остаются в очереди.</li>
+<li>При сбое публикации API возвращает 503 вместо ложного 202.</li>
+<li>Повторная доставка того же сообщения после записи файла не создаёт новое имя результата.</li>
+</ul>
+<p>Для обычных тестов подменяем <code>publish_export()</code>. Интеграционные проверки используют отдельную тестовую очередь и временную папку.</p>
+    <hr>
+    <h2>Границы примера</h2>
+<p>Данные читаем на момент обработки. Если товар изменился после постановки заявки, выгрузка отразит состояние, которое worker увидит при чтении.</p>
+<p>Файлы сохраняются на диске worker. Для нескольких машин понадобится общее файловое или объектное хранилище. В учебном запуске все процессы работают из одной папки проекта.</p>
+<p>Проверка существования файла помогает при последовательных повторах. Одновременные дубли, повтор HTTP-запроса и очистка старых выгрузок требуют отдельной политики.</p>
+<p>Экспорт читает SQL, но не изменяет его, поэтому здесь не нужно связывать SQL commit с публикацией сообщения.</p>
+    <hr>
+    <h2>Практика и следующая тема</h2>
+<ol>
+<li>Соберите пример по фрагментам и получите оба формата.</li>
+<li>Покажите накопление заявок и их обработку после запуска worker.</li>
+<li>Объясните, когда API возвращает 202 и когда consumer отправляет ACK.</li>
+<li>Проверьте повторную обработку сообщения с тем же export_id.</li>
+</ol>
+<p>В L12 рассмотрим Celery поверх RabbitMQ. Celery добавляет протокол и механизм выполнения задач. Его worker ожидает собственный формат сообщений, поэтому текущую очередь JSON-заявок не подключаем к нему напрямую.</p>
+    <hr>
+  </db-content>
+</div>
+</body>
+</html>

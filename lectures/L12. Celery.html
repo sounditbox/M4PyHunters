@@ -1,0 +1,484 @@
+<!doctype html>
+<html lang="ru" class="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link href="https://super-dev-styles.github.io/website-assets/styles.css" rel="stylesheet">
+  <link href="https://super-dev-styles.github.io/website-assets/view.css" rel="stylesheet">
+  <link href="https://super-dev-styles.github.io/website-assets/slides.css" rel="stylesheet">
+  <script src="https://super-dev-styles.github.io/website-assets/slides.js" defer></script>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism.min.css" rel="stylesheet">
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css" rel="stylesheet">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js"></script>
+  <title>Лекция 12: Celery, экспорт товаров и Flower</title>
+</head>
+<body>
+<div class="content lecture-content post-content">
+  <db-content>
+    <h1>Лекция 12: Celery, экспорт товаров и Flower</h1>
+    <p>Продолжаем экспорт каталога в JSON и CSV из предыдущей лекции. Разберём теорию очередей задач Celery, затем заменим собственный consumer и добавим просмотр выполнения через API и Flower.</p>
+    <p>Пример опирается на текущий SQLModel-проект, существующий JWT и роль администратора.</p>
+    <hr>
+    <h2>Что добавляет Celery к предыдущему уроку</h2>
+<p>В L11 мы сами отправляли JSON в RabbitMQ и писали цикл consumer. Функция <code>export_products(job, engine)</code> уже создаёт файл каталога.</p>
+<p>Celery задаёт протокол сообщения, находит функцию по имени и предоставляет готовый worker. Процесс worker запустим отдельной командой. Мы добавим просмотр состояния задачи и интерфейс Flower.</p>
+<p>Экспорт остаётся прежним: одна задача, аргумент <code>format</code>, необязательный фильтр <code>category</code>.</p>
+    <hr>
+    <h2>Из чего состоит Celery</h2>
+<table>
+<tr><th>Компонент</th><th>Роль в нашем проекте</th></tr>
+<tr><td>Producer</td><td>FastAPI принимает запрос администратора и публикует задачу.</td></tr>
+<tr><td>Broker: RabbitMQ</td><td>Очередь <code>celery_exports</code> передаёт задачу worker.</td></tr>
+<tr><td>Worker: Celery</td><td>Отдельный процесс читает товары из SQL и создаёт JSON или CSV.</td></tr>
+<tr><td>Result backend: Redis</td><td>Хранит состояние и возвращённое имя файла.</td></tr>
+<tr><td>Flower</td><td>Показывает worker и события выполнения задач.</td></tr>
+</table>
+<p><code>Celery(...)</code> создаёт объект конфигурации. Сам worker запускается отдельной командой.</p>
+    <hr>
+    <h2>Путь одной выгрузки</h2>
+<svg viewBox="0 0 900 330" role="img" aria-labelledby="export-flow-title" style="max-width:900px;width:100%;height:auto">
+<title id="export-flow-title">FastAPI публикует задачу в RabbitMQ. Worker создаёт файл и сохраняет состояние в Redis. Flower наблюдает события.</title>
+<defs><marker id="flow-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#475569"/></marker></defs>
+<g fill="none" stroke="#475569" stroke-width="2" marker-end="url(#flow-arrow)">
+<path d="M185 65H305"/><path d="M505 65H620"/><path d="M720 105V180"/>
+<path d="M620 85H565V155H230V218H185"/><path d="M100 105V180"/>
+<path d="M820 65H870V285H405V255"/>
+</g>
+<g font-family="Arial,sans-serif" font-size="18" text-anchor="middle">
+<rect x="15" y="25" width="170" height="80" rx="8" fill="#eff6ff" stroke="#2563eb"/><text x="100" y="60">FastAPI</text><text x="100" y="85" font-size="14">POST / GET</text>
+<rect x="305" y="25" width="200" height="80" rx="8" fill="#fff7ed" stroke="#ea580c"/><text x="405" y="60">RabbitMQ</text><text x="405" y="85" font-size="14">celery_exports</text>
+<rect x="620" y="25" width="200" height="80" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="720" y="60">Celery worker</text><text x="720" y="85" font-size="14">export_products_task</text>
+<rect x="15" y="180" width="170" height="75" rx="8" fill="#fef2f2" stroke="#dc2626"/><text x="100" y="212">Redis / DB 1</text><text x="100" y="237" font-size="14">state + filename</text>
+<rect x="305" y="180" width="200" height="75" rx="8" fill="#faf5ff" stroke="#9333ea"/><text x="405" y="212">Flower</text><text x="405" y="237" font-size="14">события через broker</text>
+<rect x="620" y="180" width="200" height="80" rx="8" fill="#f8fafc" stroke="#64748b"/><text x="720" y="212">SQL + exports/</text><text x="720" y="237" font-size="14">товары и готовый файл</text>
+<text x="244" y="52" font-size="13">заявка</text><text x="561" y="52" font-size="13">задача</text><text x="735" y="280" font-size="13">события через broker</text>
+</g>
+</svg>
+<p>API возвращает <code>202</code> с идентификатором. Готовый файл лежит в общей папке <code>exports/</code>, а GET читает состояние из Redis.</p>
+    <hr>
+    <h2>Как worker находит Python-функцию</h2>
+<p>Сообщение Celery содержит имя зарегистрированной задачи, её ID и сериализованные аргументы. Worker импортирует модуль <code>app.tasks</code> и находит задачу с таким именем.</p>
+<p>Передаём обычный словарь: UUID превращаем в строку через <code>model_dump(mode="json")</code>. Соединение с БД, Session и объект Request остаются в своём процессе.</p>
+<p>Старый consumer понимает наш JSON из L11. Celery ожидает собственный протокол, поэтому выделяем новую очередь <code>celery_exports</code>. Очередь <code>product_exports</code> с ней не смешиваем.</p>
+    <hr>
+    <h2>Broker и result backend</h2>
+<table>
+<tr><th>RabbitMQ</th><th>Redis</th></tr>
+<tr><td>Доставляет сообщение worker.</td><td>Отвечает на вопрос «что известно о выполнении?»</td></tr>
+<tr><td>Нужен для постановки задачи.</td><td>Нужен для нашего GET состояния.</td></tr>
+<tr><td>Хранит параметры экспорта.</td><td>Хранит состояние и маленький результат: имя файла.</td></tr>
+</table>
+<p>Файл выгрузки в Redis не помещаем. Для backend используем Redis DB 1, а существующий кэш продолжает использовать DB 0.</p>
+<p>Номер DB разделяет ключи, но не ресурсы и не права доступа. Настроенный в проекте Redis работает без сохранения на диск: после его перезапуска результаты исчезнут.</p>
+    <hr>
+    <h2>Состояния задачи</h2>
+<table>
+<tr><th>Состояние</th><th>Что можно сказать</th></tr>
+<tr><td><code>PENDING</code></td><td>Backend пока не знает результата. Задача может ждать, отсутствовать или уже потерять результат по TTL.</td></tr>
+<tr><td><code>STARTED</code></td><td>Worker начал работу. Для этого включаем <code>task_track_started</code>.</td></tr>
+<tr><td><code>SUCCESS</code></td><td>Функция завершилась и вернула имя файла.</td></tr>
+<tr><td><code>FAILURE</code></td><td>Функция выбросила исключение. Подробности смотрим в логах worker.</td></tr>
+</table>
+<p>Celery также использует <code>RETRY</code> и <code>REVOKED</code>. Повторы и отмену сегодня не настраиваем. На маленькой выгрузке <code>STARTED</code> может проскочить между двумя GET-запросами.</p>
+    <hr>
+    <h2>Почему PENDING не доказывает существование задачи</h2>
+<p><code>AsyncResult("случайный-id").state</code> тоже вернёт <code>PENDING</code>. Backend не хранит полный реестр всех когда-либо отправленных задач.</p>
+<p>В примере результат живёт один час. После истечения TTL или перезапуска Redis успешная задача снова выглядит как <code>PENDING</code>, хотя файл может остаться на диске.</p>
+<p>Поэтому GET возвращает честное пояснение и не выдаёт <code>404</code> только на основании <code>PENDING</code>. Полноценный реестр заявок в SQL понадобится для постоянной истории, но в этой лекции его не добавляем.</p>
+    <hr>
+    <h2>Вызов функции и постановка задачи</h2>
+<table>
+<tr><th>Выражение</th><th>Где выполняется работа</th></tr>
+<tr><td><code>task(payload)</code></td><td>Сразу в текущем процессе, без очереди.</td></tr>
+<tr><td><code>task.delay(payload)</code></td><td>Публикует сообщение с аргументом. Короткая форма вызова.</td></tr>
+<tr><td><code>task.apply_async(args=[payload], task_id=...)</code></td><td>Публикует сообщение и позволяет задать ID и параметры отправки.</td></tr>
+</table>
+<p>Используем <code>apply_async</code>, чтобы ID задачи совпадал с <code>export_id</code>. Публикация синхронная и может ждать сеть, поэтому HTTP-обработчик напишем через обычный <code>def</code>. FastAPI выполнит его в пуле потоков.</p>
+<p>В HTTP-запросе не вызываем <code>result.get()</code>: иначе снова будем ждать готовый файл.</p>
+    <hr>
+    <h2>План реализации в Products API</h2>
+<ol>
+<li>Добавим Celery и Flower, настройки broker/backend.</li>
+<li>Обернём готовый <code>export_products(job, engine)</code> одной Celery-задачей.</li>
+<li>Заменим постановку raw RabbitMQ на Celery в существующем POST.</li>
+<li>Добавим GET состояния, запустим worker и Flower.</li>
+</ol>
+<p>Схемы <code>ExportRequest</code>, <code>ExportJob</code>, <code>ExportAccepted</code>, JSON/CSV writers и SQLModel остаются прежними. Новые POST и GET доступны только <code>admin</code>.</p>
+    <hr>
+    <h2>Среда запуска: API на хосте, worker в Linux</h2>
+<p><a href="https://docs.celeryq.dev/en/stable/getting-started/introduction.html">Celery официально не поддерживает Windows</a>. В нашем Windows-проекте оставляем API в привычном терминале, а worker и Flower запускаем в Linux-контейнерах Docker Desktop.</p>
+<p>Один небольшой Dockerfile установит те же зависимости из <code>uv.lock</code>. Общий bind mount <code>./exports:/app/exports</code> покажет готовый файл в папке проекта.</p>
+<p>Обходной запуск с <code>--pool=solo</code> в Windows встречается в примерах, но поддерживаемой средой от этого не становится. На занятии используем один способ запуска через Docker.</p>
+<p>Команды ниже выполняем из корня проекта. Docker Desktop должен работать в режиме Linux containers.</p>
+    <hr>
+    <h2>Зависимости и Settings</h2>
+<p>Python проекта: <code>3.14</code>. У Celery поддержка этой версии <a href="https://docs.celeryq.dev/en/stable/history/whatsnew-5.6.html">появилась в ветке <code>5.6</code></a>.</p>
+<pre class="language-powershell"><code>uv add &quot;celery[redis]&gt;=5.6,&lt;6&quot; &quot;flower&gt;=2.0,&lt;3&quot;
+</code></pre>
+<p>В существующий класс <code>Settings</code> в <code>app/core/config.py</code> рядом с <code>rabbitmq_url</code> добавляем одно поле. Остальные настройки сохраняем.</p>
+<pre class="language-python" data-file="app/core/config.py" data-mode="class-fields"><code>rabbitmq_url: str | None = None
+celery_result_backend: str = &quot;redis://127.0.0.1:6379/1&quot;
+</code></pre>
+<p>Команда <code>uv add</code> обновит <code>pyproject.toml</code> и <code>uv.lock</code>. Эти файлы используем и на хосте, и при сборке контейнера.</p>
+    <hr>
+    <h2>Переменные .env на хосте</h2>
+<p>Дополняем существующий <code>.env</code>. Секреты JWT, пароли пользователей и настройки MongoDB сохраняем как раньше.</p>
+<pre class="language-ini"><code>RABBITMQ_URL=amqp://products:products@127.0.0.1:5672/
+CELERY_RESULT_BACKEND=redis://127.0.0.1:6379/1
+DATABASE_URL=postgresql+psycopg://products:products@127.0.0.1:5432/products
+REDIS_URL=redis://127.0.0.1:6379/0
+</code></pre>
+<p>Это адреса для API на хосте. В контейнере <code>127.0.0.1</code> указывает на сам контейнер, поэтому ниже Compose переопределит адреса на <code>rabbitmq</code>, <code>redis</code> и <code>postgres</code>.</p>
+<p>Для этой версии экспорта <code>RABBITMQ_URL</code> обязателен. Файл <code>.env</code> в Git не добавляем.</p>
+    <hr>
+    <h2>Объект Celery и регистрация задач</h2>
+<p>Новый файл <code>app/celery_app.py</code>, часть 1/2. Все части одного файла записываем подряд.</p>
+<pre class="language-python" data-file="app/celery_app.py" data-mode="replace"><code>from celery import Celery
+
+from app.core.config import get_settings
+
+settings = get_settings()
+if settings.rabbitmq_url is None:
+    raise RuntimeError(&quot;Для экспорта задайте RABBITMQ_URL&quot;)
+
+celery_app = Celery(
+    &quot;products&quot;,
+    broker=settings.rabbitmq_url,
+    backend=settings.celery_result_backend,
+    include=[&quot;app.tasks&quot;],
+)
+</code></pre>
+<p><code>include</code> заставит worker импортировать <code>app.tasks</code>. Без регистрации worker не сможет выполнить задачу по имени.</p>
+    <hr>
+    <h2>Очередь, результат и сериализация</h2>
+<p><code>app/celery_app.py</code>, часть 2/2.</p>
+<pre class="language-python" data-file="app/celery_app.py" data-mode="append"><code>celery_app.conf.update(
+    task_default_queue=&quot;celery_exports&quot;,
+    task_serializer=&quot;json&quot;,
+    result_serializer=&quot;json&quot;,
+    accept_content=[&quot;json&quot;],
+    task_track_started=True,
+    result_expires=3600,
+    task_send_sent_event=True,
+    broker_connection_timeout=3,
+    broker_transport_options={&quot;confirm_publish&quot;: True},
+)
+</code></pre>
+<p><code>result_expires</code> задаёт TTL результата в секундах. <code>task_send_sent_event</code> включает событие отправки для Flower. Подтверждение публикации сообщает producer, что RabbitMQ принял сообщение.</p>
+    <hr>
+    <h2>Celery-задача для готовой функции экспорта</h2>
+<p>Новый полный файл <code>app/tasks.py</code>.</p>
+<pre class="language-python" data-file="app/tasks.py" data-mode="replace"><code>from app.celery_app import celery_app
+from app.core.config import get_settings
+from app.db.database import create_database_engine
+from app.schemas.export import ExportJob
+from app.services.export import export_products
+
+
+@celery_app.task(name=&quot;app.tasks.export_products&quot;)
+def export_products_task(payload: dict) -&gt; str:
+    job = ExportJob.model_validate(payload)
+    engine = create_database_engine(get_settings().database_url)
+    try:
+        path = export_products(job, engine)
+        return path.name
+    finally:
+        engine.dispose()
+</code></pre>
+<p>Задача получает JSON-совместимый словарь и возвращает строку. Engine и Session из HTTP-запроса сюда не передаём. У каждого вызова свой Engine, который закрывается даже при ошибке записи.</p>
+    <hr>
+    <h2>Существующий сервис экспорта</h2>
+<p><code>app/services/export.py</code> продолжает читать товары, выбирать writer по <code>job.format</code> и писать файл <code>exports/&lt;export_id&gt;.&lt;format&gt;</code>.</p>
+<p>Из сервиса удаляем старый <code>async def make_export(request, data)</code> и импорт <code>publish_export</code>. В импорте схем оставляем <code>ExportJob</code>. Импорт <code>uuid4</code> сохраняем: он нужен временному файлу.</p>
+<pre class="language-python"><code># Этот вызов теперь делает app/tasks.py:
+path = export_products(job, engine)
+# В result backend сохраняем только имя:
+return path.name
+</code></pre>
+<p>Функции <code>load_products</code>, <code>write_json</code>, <code>write_csv</code>, <code>export_products</code> и словарь <code>WRITERS</code> не переписываем.</p>
+    <hr>
+    <h2>Схема ответа о состоянии</h2>
+<p>В конец <code>app/schemas/export.py</code> добавляем класс. <code>BaseModel</code> и <code>UUID</code> уже импортированы в этом файле.</p>
+<pre class="language-python" data-file="app/schemas/export.py" data-mode="append"><code>class ExportStatus(BaseModel):
+    export_id: UUID
+    state: str
+    filename: str | None = None
+    detail: str | None = None
+</code></pre>
+<p>Существующие три схемы сохраняем. POST по-прежнему вернёт <code>export_id</code>, ожидаемое имя файла и <code>status="queued"</code>. Это подтверждение постановки, а не завершения.</p>
+    <hr>
+    <h2>Роутер экспорта: импорты</h2>
+<p>Заменяем содержимое <code>app/routers/export.py</code>. Часть 1/3.</p>
+<pre class="language-python" data-file="app/routers/export.py" data-mode="replace"><code>from uuid import UUID, uuid4
+
+from fastapi import APIRouter, HTTPException
+from kombu.exceptions import OperationalError
+from redis.exceptions import RedisError
+
+from app.celery_app import celery_app
+from app.dependencies.auth import AdminUserDep
+from app.schemas.export import (
+    ExportAccepted, ExportJob, ExportRequest, ExportStatus,
+)
+from app.tasks import export_products_task
+
+router = APIRouter(prefix=&quot;/products&quot;, tags=[&quot;Exports&quot;])
+</code></pre>
+<p><code>AdminUserDep</code> используем в сигнатурах обоих обработчиков. Импорт сам по себе проверку прав не включает.</p>
+    <hr>
+    <h2>POST: постановка задачи вместо raw-сообщения</h2>
+<p><code>app/routers/export.py</code>, часть 2/3.</p>
+<pre class="language-python" data-file="app/routers/export.py" data-mode="append"><code>@router.post(&quot;/exports&quot;, response_model=ExportAccepted, status_code=202)
+def request_export(data: ExportRequest, _admin: AdminUserDep) -&gt; ExportAccepted:
+    job = ExportJob(export_id=uuid4(), **data.model_dump())
+    try:
+        export_products_task.apply_async(
+            args=[job.model_dump(mode=&quot;json&quot;)],
+            task_id=str(job.export_id),
+            retry=False,
+        )
+    except OperationalError:
+        raise HTTPException(
+            status_code=503, detail=&quot;Не удалось подтвердить постановку задачи&quot;,
+        ) from None
+    return ExportAccepted(
+        export_id=job.export_id,
+        filename=f&quot;{job.export_id}.{job.format}&quot;,
+    )
+</code></pre>
+<p><code>retry=False</code> отключает повторы публикации в HTTP-запросе. Если подтверждение потерялось, ответ <code>503</code> не доказывает, что broker не получил задачу. Повторный POST создаст новую заявку.</p>
+    <hr>
+    <h2>GET: состояние без ожидания готового файла</h2>
+<p><code>app/routers/export.py</code>, часть 3/3.</p>
+<pre class="language-python" data-file="app/routers/export.py" data-mode="append"><code>@router.get(&quot;/exports/{export_id}&quot;, response_model=ExportStatus)
+def get_export_status(export_id: UUID, _admin: AdminUserDep) -&gt; ExportStatus:
+    task = celery_app.AsyncResult(str(export_id))
+    try:
+        state = task.state
+        filename = task.result if state == &quot;SUCCESS&quot; else None
+    except RedisError:
+        raise HTTPException(
+            status_code=503, detail=&quot;Состояние задач временно недоступно&quot;,
+        ) from None
+    detail = None
+    if state == &quot;PENDING&quot;:
+        detail = &quot;Задача ожидает запуска, неизвестна или её результат истёк&quot;
+    elif state == &quot;FAILURE&quot;:
+        detail = &quot;Выгрузка завершилась ошибкой. Обратитесь к администратору&quot;
+    return ExportStatus(
+        export_id=export_id, state=state, filename=filename, detail=detail,
+    )
+</code></pre>
+<p>Читаем <code>task.result</code> только при <code>SUCCESS</code>. При <code>FAILURE</code> там может находиться объект исключения, а в traceback могут быть внутренние данные. HTTP-клиент получает общее сообщение.</p>
+    <hr>
+    <h2>Что меняется в основном lifespan</h2>
+<p>Producer Celery не использует <code>app.state.export_channel</code>. В <code>app/core/lifespan.py</code> удаляем импорт <code>open_export_channel</code>, ветку <code>if settings.rabbitmq_url ...</code> с <code>async with</code> и присваивания <code>app.state.export_channel</code>.</p>
+<p>После существующей инициализации SQL, MongoDB и Redis внутри того же <code>try</code> остаётся обычный <code>yield</code>:</p>
+<pre class="language-python"><code>        # Здесь остаются seed_users, MongoDB и Redis.
+        yield
+    finally:
+        # Здесь остаётся освобождение ресурсов из следующего слайда.
+</code></pre>
+<p>Отдельный lifespan для Celery не нужен. <code>app/main.py</code> уже подключает роутер экспорта, повторно регистрировать его не надо.</p>
+    <hr>
+    <h2>Завершение основного lifespan</h2>
+<p>В конце прежнего <code>lifespan</code> сохраняем гарантированное закрытие ресурсов из L11:</p>
+<pre class="language-python"><code>    finally:
+        try:
+            if redis_client is not None:
+                await redis_client.aclose()
+        finally:
+            try:
+                if mongo_client is not None:
+                    await mongo_client.close()
+            finally:
+                engine.dispose()
+                logger.info(&quot;App shutting down...&quot;)
+</code></pre>
+<p>Переменные <code>mongo_client</code> и <code>redis_client</code>, как раньше, создаём со значением <code>None</code> перед <code>try</code>. Ошибка закрытия одного клиента не должна помешать закрыть остальные ресурсы.</p>
+    <hr>
+    <h2>Один образ для worker и Flower</h2>
+<p>Создаём <code>Dockerfile.celery</code> в корне проекта. API продолжаем запускать на хосте.</p>
+<pre class="language-docker" data-file="Dockerfile.celery" data-mode="replace"><code>FROM python:3.14-slim
+COPY --from=ghcr.io/astral-sh/uv:0.11.15 /uv /uvx /bin/
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+COPY app ./app
+ENV PATH=&quot;/app/.venv/bin:$PATH&quot;
+RUN useradd --create-home celery &amp;&amp; mkdir exports &amp;&amp; chown celery exports
+USER celery
+CMD [&quot;celery&quot;, &quot;-A&quot;, &quot;app.celery_app:celery_app&quot;, &quot;worker&quot;, &quot;--loglevel=info&quot;, &quot;--concurrency=1&quot;, &quot;-E&quot;]
+</code></pre>
+<p>Зависимости копируем до кода, чтобы Docker повторно использовал слой установки. Worker запускается в Linux с одним дочерним процессом. <code>-E</code> включает события выполнения для Flower.</p>
+    <hr>
+    <h2>Контекст сборки и папка результата</h2>
+<p>Новый <code>.dockerignore</code> в корне. Если файл уже есть, дополняем его этим списком.</p>
+<pre class="language-text" data-file=".dockerignore" data-mode="merge"><code>.git
+.venv
+.env
+data
+exports
+.test-tmp
+__pycache__
+.pytest_cache
+lectures
+</code></pre>
+<p>Секреты и данные не попадают в контекст сборки. Контейнер получит переменные через <code>env_file</code>, а <code>exports/</code> через bind mount.</p>
+<pre class="language-powershell"><code>New-Item -ItemType Directory -Force exports
+</code></pre>
+<p>В <code>.gitignore</code> добавляем <code>exports/</code> и <code>data/</code>, если их ещё нет. Это локальные результаты и данные broker, а не исходный код.</p>
+    <hr>
+    <h2>Сервис celery-worker в compose.yaml</h2>
+<p>Вставляем внутрь существующего раздела <code>services:</code>, перед корневым <code>volumes:</code>. Сервисы БД, Redis и RabbitMQ сохраняем.</p>
+<pre class="language-yaml" data-file="compose.yaml" data-mode="services-entry"><code>  celery-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.celery
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://products:products@postgres:5432/products
+      RABBITMQ_URL: amqp://products:products@rabbitmq:5672/
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    volumes:
+      - ./exports:/app/exports
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+</code></pre>
+<p>Содержимое файла <code>.env</code> передаётся контейнеру. Значения из <code>environment</code> заменяют адреса хоста адресами внутри сети Compose. Готовый файл появится в <code>exports/</code> проекта.</p>
+    <hr>
+    <h2>Сервис Flower в том же Compose</h2>
+<p>Ещё один элемент в том же <code>services:</code>. Используем тот же Dockerfile, но другую команду.</p>
+<pre class="language-yaml" data-file="compose.yaml" data-mode="services-entry"><code>  flower:
+    build:
+      context: .
+      dockerfile: Dockerfile.celery
+    env_file: .env
+    environment:
+      RABBITMQ_URL: amqp://products:products@rabbitmq:5672/
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    command: [&quot;celery&quot;, &quot;-A&quot;, &quot;app.celery_app:celery_app&quot;, &quot;flower&quot;, &quot;--port=5555&quot;]
+    ports:
+      - &quot;127.0.0.1:5555:5555&quot;
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+</code></pre>
+<p>Публикуем порт только на <code>127.0.0.1</code>. Это локальный учебный интерфейс без отдельного входа. Для общего доступа Flower потребуется собственная аутентификация.</p>
+    <hr>
+    <h2>Запуск инфраструктуры и API</h2>
+<p>Старый процесс <code>uv run python -m app.workers.export</code> останавливаем. Его исходный код можно оставить для сравнения с L11.</p>
+<pre class="language-powershell"><code>docker compose config --quiet
+docker compose up -d postgres mongo redis rabbitmq
+uv run alembic upgrade head
+uv run uvicorn app.main:app --reload
+</code></pre>
+<p>В <code>http://127.0.0.1:8000/docs</code> получаем JWT существующего администратора и нажимаем Authorize. Создаём несколько товаров с разными категориями, если база пустая.</p>
+<p>Сначала можно оставить worker выключенным, чтобы увидеть задачу в очереди.</p>
+    <hr>
+    <h2>Запуск Flower и worker</h2>
+<p>Во втором терминале из корня проекта:</p>
+<pre class="language-powershell"><code>docker compose up -d --build flower
+docker compose up -d --build celery-worker
+docker compose logs -f celery-worker
+</code></pre>
+<p>При первом запуске Docker скачает Python/uv и установит зависимости. В логах worker проверяем очередь <code>celery_exports</code>, имя <code>app.tasks.export_products</code> и сообщение <code>ready</code>.</p>
+<p>Flower открываем по адресу <a href="http://127.0.0.1:5555">http://127.0.0.1:5555</a> до отправки тестовых задач. После изменения Python-кода пересобираем worker: bind mount для исходников здесь не настроен.</p>
+    <hr>
+    <h2>Проверка JSON и CSV через Swagger</h2>
+<p>Два запроса <code>POST /products/exports</code> с JWT администратора:</p>
+<pre class="language-json"><code>{&quot;format&quot;: &quot;json&quot;}
+
+{&quot;format&quot;: &quot;csv&quot;, &quot;category&quot;: &quot;electronics&quot;}
+</code></pre>
+<p>Каждый ответ имеет HTTP <code>202</code> и собственный <code>export_id</code>. Для каждого ID вызываем <code>GET /products/exports/{export_id}</code>, пока не получим <code>SUCCESS</code>.</p>
+<pre class="language-json"><code>{
+  &quot;export_id&quot;: &quot;4ac97df5-6be7-41be-aed5-7f46fe514233&quot;,
+  &quot;state&quot;: &quot;SUCCESS&quot;,
+  &quot;filename&quot;: &quot;4ac97df5-6be7-41be-aed5-7f46fe514233.csv&quot;,
+  &quot;detail&quot;: null
+}
+</code></pre>
+<p>UUID в примере иллюстративный. Используем ID из своего POST. GET возвращает имя файла, отдельный HTTP endpoint скачивания в этой лекции не добавляем.</p>
+    <hr>
+    <h2>Проверка файлов в общей папке</h2>
+<p>В третьем терминале подставляем реальные имена из ответов:</p>
+<pre class="language-powershell"><code>Get-ChildItem exports
+Get-Content &#x27;exports/&lt;export_id&gt;.json&#x27; -Encoding utf8 | ConvertFrom-Json
+Import-Csv &#x27;exports/&lt;export_id&gt;.csv&#x27; -Encoding utf8
+</code></pre>
+<ul>
+<li>JSON содержит все товары. CSV с фильтром содержит только указанную категорию.</li>
+<li>Поля файла: <code>id</code>, <code>name</code>, <code>category</code>, <code>price</code>, <code>stock_count</code>.</li>
+<li>Для пустой категории получаем <code>[]</code> в JSON или только строку заголовков в CSV.</li>
+</ul>
+<p>Если папка недоступна на запись пользователю контейнера, проверяем права bind mount. Готовые файлы worker создаёт только в общей папке <code>exports/</code>.</p>
+    <hr>
+    <h2>Что показывает Flower</h2>
+<p>Во вкладке Workers видим подключённый worker. В Tasks находим задачу по тому же UUID, смотрим имя, состояние и длительность.</p>
+<p>Flower получает события Celery через broker. GET нашего API читает Redis backend. Поэтому история Flower и ответы GET могут различаться после перезапуска или потери событий.</p>
+<p>В этой конфигурации Flower не сохраняет историю на диск. Запускаем его до демонстрационных задач. Аргументы, результат и ошибки в UI доступны оператору, поэтому общий публичный доступ к нему не открываем.</p>
+<p>RabbitMQ Management UI на <code>http://127.0.0.1:15672</code> по-прежнему показывает очередь <code>celery_exports</code> и её сообщения, но не заменяет историю выполнения.</p>
+    <hr>
+    <h2>Наблюдение за задачей без worker</h2>
+<ol>
+<li>Останавливаем worker: <code>docker compose stop celery-worker</code>.</li>
+<li>Отправляем новый POST. Получаем <code>202</code> и ID.</li>
+<li>GET возвращает <code>PENDING</code>. В RabbitMQ у очереди растёт число сообщений Ready.</li>
+<li>Запускаем <code>docker compose start celery-worker</code>. Задача выполняется, GET возвращает <code>SUCCESS</code>, файл появляется в проекте.</li>
+</ol>
+<p>Распределение задач по нескольким worker и тонкую настройку потребления разберём отдельно.</p>
+    <hr>
+    <h2>Проверка ошибок и доступа</h2>
+<table>
+<tr><th>Сценарий</th><th>Ожидаемый результат</th></tr>
+<tr><td>POST или GET без JWT</td><td><code>401</code>. Обычный пользователь с JWT получает <code>403</code>.</td></tr>
+<tr><td><code>format="xlsx"</code> или невалидная категория</td><td><code>422</code>, задача не публикуется.</td></tr>
+<tr><td>GET со случайным корректным UUID</td><td><code>PENDING</code> с пояснением об отсутствии сведений.</td></tr>
+<tr><td>Broker недоступен при POST</td><td><code>503</code> после ошибки публикации.</td></tr>
+<tr><td>Redis backend недоступен при GET</td><td><code>503</code> вместо ложного состояния задачи.</td></tr>
+<tr><td>Исключение внутри задачи</td><td><code>FAILURE</code> с общим сообщением клиенту, подробности в логах worker.</td></tr>
+</table>
+<p>Отказы проверяем только на учебной среде. Для демонстрации FAILURE можно временно добавить <code>raise RuntimeError("demo")</code> в начало задачи, пересобрать worker, отправить запрос, затем удалить строку и снова пересобрать.</p>
+    <hr>
+    <h2>Границы сегодняшнего примера</h2>
+<p>Celery не превращает каждое выполнение в гарантированно однократное. ID задачи помогает сопоставить ответы, события и файл, но сам по себе не устраняет дубли.</p>
+<p>Backend с TTL подходит для наблюдения за недавними задачами. Для постоянной истории, владельца заявки и надёжного восстановления понадобится дополнительное хранение.</p>
+<p>Существующий writer читает каталог целиком в память. Для большого каталога понадобятся чтение порциями и другие ограничения ресурсов.</p>
+<p>Сегодня получаем понятный учебный цикл: постановка, выполнение, состояние и проверяемый файл. Повторы, подтверждения выполнения и DLQ разберём в теме надёжности.</p>
+    <hr>
+    <h2>Практика и следующий урок</h2>
+<ol>
+<li>Реализовать фрагменты и проверить обе выгрузки с фильтром и без него.</li>
+<li>Найти одну задачу по UUID в ответе POST, Flower, GET и имени файла.</li>
+<li>Повторить опыт с выключенным worker и объяснить, что означает <code>PENDING</code>.</li>
+</ol>
+<p>В следующей лекции займёмся расписанием и масштабированием. <b>Celery Beat</b> периодически публикует задачи, а worker выполняет их обычным способом. Сегодня Beat не запускаем.</p>
+    <hr>
+    <h2>Официальные материалы</h2>
+<ul>
+<li><a href="https://docs.celeryq.dev/en/stable/getting-started/first-steps-with-celery.html">Celery: первый запуск, задачи и result backend</a></li>
+<li><a href="https://docs.celeryq.dev/en/stable/userguide/calling.html">Celery: delay и apply_async</a></li>
+<li><a href="https://docs.celeryq.dev/en/stable/userguide/tasks.html#states">Celery: состояния, PENDING и результаты ошибок</a></li>
+<li><a href="https://docs.celeryq.dev/en/stable/userguide/configuration.html">Celery: параметры конфигурации</a></li>
+<li><a href="https://docs.celeryq.dev/en/stable/getting-started/introduction.html">Celery: платформы и ограничение Windows</a></li>
+<li><a href="https://docs.celeryq.dev/en/stable/history/whatsnew-5.6.html">Celery 5.6: начало поддержки Python 3.14</a></li>
+<li><a href="https://flower.readthedocs.io/en/latest/install.html">Flower: установка и запуск</a>, <a href="https://flower.readthedocs.io/en/latest/config.html">конфигурация и события</a></li>
+<li><a href="https://docs.astral.sh/uv/guides/integration/docker/">uv: установка зависимостей в Docker</a></li>
+</ul>
+<p>Исходный материал: <code>ru.javarush.python.fastapi.presentation.level12.html</code>. Здесь он адаптирован под текущий Products API и продолжение L11.</p>
+    <hr>
+  </db-content>
+</div>
+</body>
+</html>

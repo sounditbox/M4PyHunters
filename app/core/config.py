@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     attributes_cache_ttl_seconds: int = Field(default=30, gt=0)
     auth_rate_limit_per_minute: int = Field(default=5, gt=0)
 
+    rabbitmq_url: str | None = None
+
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8",
     )

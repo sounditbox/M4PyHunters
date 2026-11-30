@@ -7,6 +7,7 @@ from redis.asyncio import Redis
 from sqlmodel import Session
 
 from app.core.logging_conf import configure_logging
+from app.core.rabbitmq import open_export_channel
 from app.db.bootstrap import seed_users
 from app.db.database import create_database_engine
 from app.db.mongodb import ensure_product_attribute_indexes
@@ -25,6 +26,7 @@ async def lifespan(app: FastAPI):
     app.state.redis = None
     app.state.engine = engine
     app.state.mongo_database = None
+    app.state.export_channel = None
     try:
         if settings.debug:
             with Session(engine) as db:
@@ -45,8 +47,14 @@ async def lifespan(app: FastAPI):
                 socket_connect_timeout=1, socket_timeout=1,
             )
             app.state.redis = redis_client
-        yield
+        if settings.rabbitmq_url is None:
+            yield
+        else:
+            async with open_export_channel(settings.rabbitmq_url) as channel:
+                app.state.export_channel = channel
+                yield
     finally:
+        app.state.export_channel = None
         try:
             if redis_client is not None:
                 await redis_client.aclose()
@@ -56,4 +64,4 @@ async def lifespan(app: FastAPI):
                     await mongo_client.close()
             finally:
                 engine.dispose()
-    logger.info("App shutting down...")
+                logger.info("App shutting down...")
