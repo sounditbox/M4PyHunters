@@ -1,3 +1,25 @@
+x-app: &app
+  image: ghcr.io/astral-sh/uv:python3.14-trixie-slim
+  working_dir: /app
+  env_file: .env
+  volumes:
+    - .:/app
+  environment:
+    UV_PROJECT_ENVIRONMENT: /opt/venv
+    DATABASE_URL: postgresql+psycopg://products:products@postgres:5432/products
+    MONGODB_URL: mongodb://mongo:mongo@mongo:27017/?authSource=admin
+    REDIS_URL: redis://redis:6379/0
+    RABBITMQ_URL: amqp://products:products@rabbitmq:5672/
+  depends_on:
+    postgres:
+      condition: service_healthy
+    mongo:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+    rabbitmq:
+      condition: service_healthy
+
 services:
   postgres:
     image: postgres:17-alpine
@@ -61,6 +83,27 @@ services:
       timeout: 5s
       retries: 20
 
+  app:
+    <<: *app
+    command: >
+      uv run --frozen --no-dev
+      uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+
+  celery-worker:
+    <<: *app
+    command: >
+      uv run --frozen --no-dev
+      celery -A app.celery:celery_app worker -l info -E -c 1
+
+  flower:
+    <<: *app
+    command: >
+      uv run --frozen --no-dev
+      celery -A app.celery:celery_app flower --port=5555
+    ports:
+      - "5555:5555"
 
 volumes:
   postgres_data:

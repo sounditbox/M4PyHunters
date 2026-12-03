@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import Depends, Path, Query, APIRouter
 from starlette import status
 
+from app.celery import import_products
 from app.dependencies._redis import RedisDep
 from app.dependencies.auth import CurrentUserDep, AdminUserDep
 from app.dependencies.db import SessionDep
@@ -11,6 +12,7 @@ from app.dependencies.product import ExistingProductDep
 from app.dependencies.settings import SettingsDep
 from app.schemas.product import ProductRead, ProductCreate, ProductUpdate
 from app.schemas.product_attributes import ProductWithAttributesRead
+from app.schemas.product_import import ImportRequest
 from app.services.product import (
     get_products, create,
     replace, update, delete
@@ -96,3 +98,9 @@ async def update_product(product_id: ProductId,
 async def delete_product(product_id: ProductId, db: SessionDep,
                          _admin: AdminUserDep) -> None:
     delete(product_id, db)
+
+
+@router.post("/imports", status_code=202)
+def start_import(data: ImportRequest, admin: AdminUserDep) -> dict:
+    task = import_products.delay(data.items, admin.id)
+    return {"task_id": task.id}
