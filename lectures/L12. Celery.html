@@ -96,23 +96,19 @@
     <hr>
 
     <h2>Зависимости и подключение</h2>
-<pre class="language-powershell"><code>uv add &quot;celery[redis]&gt;=5.6,&lt;6&quot; &quot;flower&gt;=2,&lt;3&quot;
+<pre class="language-powershell"><code>uv add --no-sync &quot;celery[redis]&gt;=5.6,&lt;6&quot; &quot;flower&gt;=2,&lt;3&quot;
 </code></pre>
-<p>Используем переменные .env, настроенные на прошлой лекции:</p><pre class="language-ini"><code>RABBITMQ_URL=amqp://products:products@127.0.0.1:5672/
+<p>В .env оставляем локальные адреса из .env.example. Для контейнеров ниже зададим адреса через имена сервисов в Compose:</p><pre class="language-ini"><code>RABBITMQ_URL=amqp://products:products@127.0.0.1:5672/
 REDIS_URL=redis://127.0.0.1:6379/0
 DATABASE_URL=postgresql+psycopg://products:products@127.0.0.1:5432/products
+MONGODB_URL=mongodb://mongo:mongo@127.0.0.1:27017/?authSource=admin
 </code></pre>
 <p>Секрет JWT, пароли и настройки MongoDB остаются прежними. Redis будет хранить и кэш приложения, и результаты Celery под разными ключами.</p>
 <p>В проекте Python 3.14; <a href="https://docs.celeryq.dev/en/stable/history/whatsnew-5.6.html">его поддержка появилась в Celery 5.6</a>.</p>
     <hr>
 
     <h2>Схемы импорта</h2>
-<p>Новый полный файл <code>app/schemas/product_import.py</code>:</p><pre class="language-python" data-file="app/schemas/product_import.py" data-mode="replace"><code>from pydantic import BaseModel, ConfigDict, Field
-
-from app.schemas.product import ProductCreate
-
-
-class ImportProduct(ProductCreate):
+<p>В <code>app/schemas/product_import.py</code> добавляем схемы:</p><pre class="language-python" data-file="app/schemas/product_import.py" data-mode="replace"><code>class ImportProduct(ProductCreate):
     model_config = ConfigDict(extra=&quot;forbid&quot;)
 
 
@@ -124,22 +120,11 @@ class ImportRequest(BaseModel):
     <hr>
 
     <h2>Настройка Celery</h2>
-<p>Новый файл <code>app/celery.py</code>, часть 1/3. Все части записываем подряд.</p><pre class="language-python" data-file="app/celery.py" data-mode="replace"><code>from celery import Celery
-from pydantic import ValidationError
-from sqlmodel import Session
-
-from app.core.config import get_settings
-from app.db.database import create_database_engine
-from app.models import Product
-from app.schemas.product_import import ImportProduct
-
-settings = get_settings()
+<p>Новый файл <code>app/celery.py</code>, часть 1/3. Все части записываем подряд.</p><pre class="language-python" data-file="app/celery.py" data-mode="replace"><code>settings = get_settings()
 celery_app = Celery(
     &quot;products&quot;, broker=settings.rabbitmq_url, backend=settings.redis_url,
 )
 celery_app.conf.task_default_queue = &quot;celery_imports&quot;
-
-
 </code></pre>
 <p>broker — адрес RabbitMQ, backend — адрес Redis. Всего одна дополнительная настройка: имя очереди.</p>
 <p>celery_imports отделена от очереди product_exports из прошлой лекции: у Celery собственный формат сообщений.</p>
@@ -179,9 +164,6 @@ def import_products(items: list[dict], created_by_id: int) -&gt; dict:
 
     <h2>Один endpoint в существующем роутере</h2>
 
-<p>В <code>app/routers/product.py</code> добавляем два импорта:</p><pre class="language-python" data-file="app/routers/product.py" data-mode="add-imports"><code>from app.schemas.product_import import ImportRequest
-from app.celery import import_products
-</code></pre>
 <p>В конец того же файла добавляем обработчик:</p><pre class="language-python" data-file="app/routers/product.py" data-mode="append"><code>@router.post(&quot;/imports&quot;, status_code=202)
 def start_import(data: ImportRequest, admin: AdminUserDep) -&gt; dict:
     task = import_products.delay(data.items, admin.id)
@@ -199,19 +181,43 @@ def start_import(data: ImportRequest, admin: AdminUserDep) -&gt; dict:
 <tr><td>celery-worker</td><td>celery worker</td><td>Выполнение импорта</td></tr>
 <tr><td>flower</td><td>celery flower</td><td>Просмотр задач</td></tr></table>
 <p>Образ, папка проекта и подключения одинаковые. Вынесем их в общий YAML-шаблон, а в сервисах укажем свои команды.</p>
-<p>Используем готовый Linux-образ с Python и uv. <a href="https://docs.celeryq.dev/en/stable/getting-started/introduction.html">Celery официально не поддерживает Windows</a>, поэтому все три процесса запускаем через Docker Compose.</p>
+<p>Собираем общий образ приложения через Dockerfile. <a href="https://docs.celeryq.dev/en/stable/getting-started/introduction.html">Celery официально не поддерживает Windows</a>, поэтому все три процесса запускаем через Docker Compose.</p>
+    <hr>
+
+    <h2>Образ приложения</h2>
+<p>В корне проекта используем Dockerfile:</p><pre class="language-docker" data-file="Dockerfile" data-mode="replace"><code>FROM python:3.14-slim
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+# Указываем uv ставить пакеты в системный Python (/usr/local) вместо /app/.venv
+ENV PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    UV_PROJECT_ENVIRONMENT=&quot;/usr/local&quot;
+
+WORKDIR /app
+
+COPY pyproject.toml uv.lock ./
+
+# Ставим зависимости напрямую в систему
+RUN uv sync --locked --no-dev --no-install-project
+
+COPY . .
+
+EXPOSE 8000
+
+CMD [&quot;uvicorn&quot;, &quot;app.main:app&quot;, &quot;--reload&quot;, &quot;--host&quot;, &quot;0.0.0.0&quot;, &quot;--port&quot;, &quot;8000&quot;]
+</code></pre>
+<p>Зависимости из uv.lock устанавливаются в системный Python при сборке. Контейнеры запускают обычные команды uvicorn и celery.</p>
+<p>Перед сборкой исключаем .env и .git через .dockerignore, вместе с локальными данными и .venv.</p>
     <hr>
 
     <h2>Общий шаблон в Compose</h2>
-
-<p>В начало compose.yaml, перед существующим services, добавляем:</p><pre class="language-yaml" data-file="compose.yaml" data-mode="root-template"><code>x-app: &amp;app
-  image: ghcr.io/astral-sh/uv:python3.14-trixie-slim
-  working_dir: /app
+<p>В начале compose.yaml, перед services:</p><pre class="language-yaml" data-file="compose.yaml" data-mode="root-template"><code>x-app: &amp;app
+  build: .
   env_file: .env
   volumes:
     - .:/app
   environment:
-    UV_PROJECT_ENVIRONMENT: /opt/venv
     DATABASE_URL: postgresql+psycopg://products:products@postgres:5432/products
     MONGODB_URL: mongodb://mongo:mongo@mongo:27017/?authSource=admin
     REDIS_URL: redis://redis:6379/0
@@ -225,64 +231,45 @@ def start_import(data: ImportRequest, admin: AdminUserDep) -&gt; dict:
       condition: service_healthy
     rabbitmq:
       condition: service_healthy
-</code></pre>
-<p>В x-app храним общие настройки. &amp;app задаёт имя шаблона; ниже подключим его через &lt;&lt;: *app.</p>
+</code></pre><p>В x-app находятся сборка, настройки и bind mount. Дочерние сервисы подключают их через &lt;&lt;: *app.</p>
     <hr>
 
     <h2>Приложение в Compose</h2>
-
-<p>В существующий services, рядом с базами данных и RabbitMQ, добавляем:</p><pre class="language-yaml" data-file="compose.yaml" data-mode="services-entry"><code>  app:
+<p>В services добавляем приложение:</p><pre class="language-yaml" data-file="compose.yaml" data-mode="services-entry"><code>  app:
     &lt;&lt;: *app
-    command: &gt;
-      uv run --frozen --no-dev
-      uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     ports:
       - &quot;8000:8000&quot;
-</code></pre>
-<p>В образе уже есть Python 3.14 и uv. При запуске uv run установит зависимости из uv.lock и запустит Uvicorn. Сначала выполняем uv add из начала лекции, чтобы в lock попали Celery и Flower.</p>
-<p>Рабочая папка /app связана с папкой проекта через bind mount. UV_PROJECT_ENVIRONMENT направляет Linux-зависимости в /opt/venv внутри каждого контейнера; локальная .venv с Windows не используется.</p>
-<p>env_file передаёт секреты и пароли из .env. Значения environment переопределяют адреса подключений именами сервисов Compose.</p>
+</code></pre><p>Команда запуска API уже задана в CMD Dockerfile. Код доступен в /app через bind mount. Настройки берём из .env, а адреса подключений внутри контейнеров задаём в environment через имена сервисов.</p>
     <hr>
 
     <h2>Копии приложения: worker и Flower</h2>
-
-<p>В тот же services добавляем ещё две копии с другими командами:</p><pre class="language-yaml" data-file="compose.yaml" data-mode="services-entry"><code>  celery-worker:
+<p>В том же services добавляем worker и Flower:</p><pre class="language-yaml" data-file="compose.yaml" data-mode="services-entry"><code>  celery-worker:
     &lt;&lt;: *app
+    scale: 3
     command: &gt;
-      uv run --frozen --no-dev
-      celery -A app.celery:celery_app worker -l info -E -c 1
+      celery -A app.celery:celery_app worker -l info -E -c 3
 
   flower:
     &lt;&lt;: *app
     command: &gt;
-      uv run --frozen --no-dev
       celery -A app.celery:celery_app flower --port=5555
     ports:
       - &quot;5555:5555&quot;
-</code></pre>
-<p>&lt;&lt;: *app подставляет общие настройки. API, worker и Flower используют один код и одну SQL-базу, но работают в разных контейнерах.</p>
-<p>-A указывает на объект Celery в app.celery, -E включает события для Flower, -c 1 оставляет один процесс выполнения.</p>
-<p>Порты указаны только у API и Flower. Для worker публикация порта не требуется.</p>
+</code></pre><p>У них тот же Dockerfile и код, но другие команды запуска. scale: 3 создаёт три workers, -c 3 даёт каждому три процесса. Всего доступны девять слотов.</p>
     <hr>
 
     <h2>Миграции и запуск</h2>
-
-<p>Команды выполняем из корня проекта. Запущенный на хосте Uvicorn останавливаем: порт 8000 займёт сервис app.</p><pre class="language-powershell"><code>docker compose config --quiet
-docker compose run --rm app uv run --frozen --no-dev alembic upgrade head
+<pre class="language-powershell"><code>docker compose build
+docker compose run --rm app alembic upgrade head
 docker compose up -d app flower celery-worker
 docker compose logs -f app celery-worker
-</code></pre>
-<p>run --rm выполняет миграции во временной копии приложения. Зависимости из depends_on поднимутся до выполнения команды. Затем up запустит три основных процесса.</p>
-<p>Открываем <a href="http://127.0.0.1:8000/docs">http://127.0.0.1:8000/docs</a>, получаем JWT администратора и нажимаем Authorize. В логах worker проверяем app.celery.import_products, celery_imports и сообщение ready.</p>
-<p>Прежний worker экспорта может работать параллельно: он читает другую очередь.</p>
+</code></pre><p>Команды выполняем из корня проекта. В http://127.0.0.1:8000/docs получаем JWT администратора. В логах worker проверяем app.celery.import_products и ready.</p>
     <hr>
 
     <h2>Изменения кода и просмотр задач</h2>
-
-<p>Открываем <a href="http://127.0.0.1:5555">http://127.0.0.1:5555</a> до отправки демонстрационных задач.</p>
-<p>Код подключён через bind mount. После изменений перезапускаем процессы:</p><pre class="language-powershell"><code>docker compose restart app celery-worker flower
+<p>Открываем http://127.0.0.1:5555 до отправки задач. После изменения Python-кода перезапускаем процессы:</p><pre class="language-powershell"><code>docker compose restart app celery-worker flower
+</code></pre><p>После изменения зависимостей пересобираем образ и обновляем контейнеры:</p><pre class="language-powershell"><code>docker compose up -d --build app celery-worker flower
 </code></pre>
-<p>При первом запуске контейнеры скачают образ и установят зависимости. Каждый контейнер использует собственное окружение в /opt/venv.</p>
     <hr>
 
     <h2>Отправляем импорт</h2>

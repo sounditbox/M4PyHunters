@@ -1,0 +1,10 @@
+data/
+lectures/
+.idea/
+.venv/
+.env
+.git/
+__pycache__/
+.pytest_cache/
+.uv-cache/
+.test-tmp/

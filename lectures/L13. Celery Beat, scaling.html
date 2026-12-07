@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="ru" class="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link href="https://super-dev-styles.github.io/website-assets/styles.css" rel="stylesheet">
+  <link href="https://super-dev-styles.github.io/website-assets/view.css" rel="stylesheet">
+  <link href="https://super-dev-styles.github.io/website-assets/slides.css" rel="stylesheet">
+  <script src="https://super-dev-styles.github.io/website-assets/slides.js" defer></script>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism.min.css" rel="stylesheet">
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css" rel="stylesheet">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js"></script>
+  <title>Celery Beat и масштабирование workers</title>
+</head>
+<body>
+<div class="content lecture-content post-content">
+  <db-content>
+    <h1>Celery Beat и масштабирование workers</h1>
+    <p>Запустим сводку каталога по расписанию и сравним обработку задач одним и несколькими workers.</p>
+    <hr>
+    <h2>Что добавим в проект</h2>
+
+<p>Сводка каталога будет раз в минуту возвращать количество товаров и позиций с нулевым остатком.</p>
+<p>Затем сравним обработку партии задач одним и тремя workers. Используем уже знакомые Celery, Flower и Compose.</p>
+    <hr>
+
+    <h2>Кто ставит задачу, а кто выполняет</h2>
+<svg viewBox="0 0 980 310" role="img" aria-labelledby="beat-flow-title" style="width:100%;max-width:980px;height:auto">
+<title id="beat-flow-title">FastAPI и Beat публикуют задачи в RabbitMQ. Worker читает SQL и сохраняет отчёт в Redis.</title>
+<defs><marker id="beat-flow-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#475569"/></marker></defs>
+<g fill="none" stroke="#475569" stroke-width="2" marker-end="url(#beat-flow-arrow)">
+<path d="M220 70H260V130H300"/><path d="M220 235H260V165H300"/>
+<path d="M500 150H550"/><path d="M730 130H765V65H800"/><path d="M730 165H765V235H800"/>
+</g>
+<g font-family="Arial,sans-serif" text-anchor="middle">
+<rect x="20" y="30" width="200" height="80" rx="8" fill="#eff6ff" stroke="#2563eb"/><text x="120" y="63" font-size="23">FastAPI</text><text x="120" y="90" font-size="17">импорт по запросу</text>
+<rect x="20" y="195" width="200" height="80" rx="8" fill="#faf5ff" stroke="#9333ea"/><text x="120" y="228" font-size="23">Beat</text><text x="120" y="255" font-size="17">сводка по времени</text>
+<rect x="300" y="105" width="200" height="90" rx="8" fill="#fff7ed" stroke="#ea580c"/><text x="400" y="141" font-size="23">RabbitMQ</text><text x="400" y="170" font-size="17">celery_imports</text>
+<rect x="550" y="105" width="180" height="90" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="640" y="141" font-size="23">Worker</text><text x="640" y="170" font-size="17">выполняет задачу</text>
+<rect x="800" y="25" width="160" height="80" rx="8" fill="#fef2f2" stroke="#dc2626"/><text x="880" y="59" font-size="23">Redis</text><text x="880" y="86" font-size="17">отчёт</text>
+<rect x="800" y="195" width="160" height="80" rx="8" fill="#f8fafc" stroke="#64748b"/><text x="880" y="228" font-size="23">SQL</text><text x="880" y="255" font-size="17">товары</text>
+</g></svg>
+<p>Beat публикует задачу по расписанию. Worker выполняет её, когда освободится. Поэтому время публикации и завершения могут различаться.</p>
+<p>Импорт и сводка используют существующую очередь celery_imports. Имя функции в сообщении подсказывает worker, что вызвать.</p>
+    <hr>
+
+    <h2>Расписание</h2>
+
+<table><tr><th>Вариант</th><th>Пример</th></tr><tr><td>Интервал</td><td>Каждые 60 секунд.</td></tr><tr><td>crontab</td><td>Каждый день в 08:00 выбранного часового пояса.</td></tr></table>
+<p>Для одного расписания запускаем один Beat. Два одинаковых планировщика опубликуют повторные задачи.</p>
+<p>Beat не ждёт завершения предыдущего запуска. Если задача длится дольше интервала, выполнения могут пересечься.</p>
+    <hr>
+
+    <h2>Два способа добавить параллельность</h2>
+<svg viewBox="0 0 940 250" role="img" aria-labelledby="worker-slots-title" style="width:100%;max-width:940px;height:auto">
+<title id="worker-slots-title">Один worker с concurrency 3 даёт три слота; три таких workers дают девять слотов.</title>
+<g font-family="Arial,sans-serif" text-anchor="middle">
+<text x="215" y="29" font-size="23">1 контейнер, -c 3</text><text x="705" y="29" font-size="23">3 контейнера, -c 3</text>
+<rect x="20" y="50" width="390" height="145" rx="8" fill="#eff6ff" stroke="#2563eb"/><text x="215" y="85" font-size="21">worker</text>
+<rect x="40" y="110" width="110" height="55" rx="5" fill="white" stroke="#2563eb"/><text x="95" y="144" font-size="17">процесс 1</text>
+<rect x="160" y="110" width="110" height="55" rx="5" fill="white" stroke="#2563eb"/><text x="215" y="144" font-size="17">процесс 2</text>
+<rect x="280" y="110" width="110" height="55" rx="5" fill="white" stroke="#2563eb"/><text x="335" y="144" font-size="17">процесс 3</text>
+<rect x="490" y="50" width="130" height="145" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="555" y="85" font-size="19">worker 1</text><rect x="500" y="101" width="110" height="21" rx="3" fill="white" stroke="#16a34a"/><text x="555" y="117" font-size="16">процесс 1</text><rect x="500" y="125" width="110" height="21" rx="3" fill="white" stroke="#16a34a"/><text x="555" y="141" font-size="16">процесс 2</text><rect x="500" y="149" width="110" height="21" rx="3" fill="white" stroke="#16a34a"/><text x="555" y="165" font-size="16">процесс 3</text>
+<rect x="640" y="50" width="130" height="145" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="705" y="85" font-size="19">worker 2</text><rect x="650" y="101" width="110" height="21" rx="3" fill="white" stroke="#16a34a"/><text x="705" y="117" font-size="16">процесс 1</text><rect x="650" y="125" width="110" height="21" rx="3" fill="white" stroke="#16a34a"/><text x="705" y="141" font-size="16">процесс 2</text><rect x="650" y="149" width="110" height="21" rx="3" fill="white" stroke="#16a34a"/><text x="705" y="165" font-size="16">процесс 3</text>
+<rect x="790" y="50" width="130" height="145" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="855" y="85" font-size="19">worker 3</text><rect x="800" y="101" width="110" height="21" rx="3" fill="white" stroke="#16a34a"/><text x="855" y="117" font-size="16">процесс 1</text><rect x="800" y="125" width="110" height="21" rx="3" fill="white" stroke="#16a34a"/><text x="855" y="141" font-size="16">процесс 2</text><rect x="800" y="149" width="110" height="21" rx="3" fill="white" stroke="#16a34a"/><text x="855" y="165" font-size="16">процесс 3</text>
+<text x="470" y="235" font-size="22">3 слота в одном worker, 9 слотов в трёх workers</text>
+</g></svg>
+<p>В нашем Linux-worker параметр -c задаёт число дочерних процессов. Compose может запустить несколько контейнеров worker.</p>
+<p>Дополнительные слоты помогают выполнять разные задачи параллельно. Одна задача сама на части не разделится. Скорость также зависит от CPU и базы данных.</p>
+    <hr>
+
+    <h2>Задача сводки</h2>
+
+<p>В app/celery.py добавляем функцию:</p><pre class="language-python" data-mode="task"><code>@celery_app.task
+def build_catalog_summary() -&gt; dict:
+    engine = create_database_engine(settings.database_url)
+    try:
+        statement = select(
+            func.count(Product.id),
+            func.count(Product.id).filter(Product.stock_count == 0),
+        )
+        with Session(engine) as db:
+            total, out_of_stock = db.exec(statement).one()
+        return {&quot;total&quot;: total, &quot;out_of_stock&quot;: out_of_stock}
+    finally:
+        engine.dispose()
+</code></pre>
+<p>Первый count считает все товары, второй только stock_count=0. Оба числа получаем одним SQL-запросом.</p>
+    <hr>
+
+    <h2>Расписание в коде</h2>
+
+<p>После task_default_queue в app/celery.py добавляем:</p><pre class="language-python" data-mode="schedule"><code>celery_app.conf.beat_schedule = {
+    &quot;catalog-summary&quot;: {
+        &quot;task&quot;: &quot;app.celery.build_catalog_summary&quot;,
+        &quot;schedule&quot;: 60.0,
+    },
+}
+</code></pre>
+<p>catalog-summary — имя записи расписания. task — имя задачи, schedule — интервал в секундах.</p>
+<p>Свежий Beat подождёт примерно минуту до первой публикации.</p>
+    <hr>
+
+    <h2>Beat в Compose</h2>
+<p>В services добавляем Beat с тем же шаблоном приложения:</p><pre class="language-yaml" data-mode="beat-service"><code>  celery-beat:
+    &lt;&lt;: *app
+    command: &gt;
+      celery -A app.celery:celery_app beat -l info
+      --schedule=/tmp/celerybeat-schedule
+</code></pre><p>Зависимости уже установлены в системный Python при сборке образа. В /tmp Beat хранит время запусков; при пересоздании контейнера этот файл пропадёт.</p><p>В текущем Compose у worker заданы scale: 3 и -c 3. Для первого опыта временно оставим один контейнер.</p>
+    <hr>
+
+    <h2>Запуск</h2>
+<pre class="language-powershell"><code>docker compose up -d --build --scale celery-worker=1 app flower celery-worker celery-beat
+docker compose restart celery-worker celery-beat
+</code></pre><p>После правки кода перезапуск загружает обновлённый app/celery.py. Открываем Flower на http://127.0.0.1:5555. Логи Beat: docker compose logs -f celery-beat.</p>
+    <hr>
+
+    <h2>Проверка расписания</h2>
+
+<ol><li>Ждём примерно минуту.</li><li>В логах Beat видим Sending due task, в Flower — задачу build_catalog_summary.</li><li>Открываем результат. Например, для трёх товаров, один из которых закончился:</li></ol><pre class="language-json"><code>{&quot;total&quot;: 3, &quot;out_of_stock&quot;: 1}
+</code></pre>
+<p>Меняем остаток товара через PATCH /products/{product_id}. Проверяем числа в следующей сводке.</p>
+    <hr>
+
+    <h2>Если worker остановлен</h2>
+
+<ol><li>Выполняем <code>docker compose stop celery-worker</code>.</li><li>Ждём один интервал. В RabbitMQ у celery_imports растёт Ready.</li><li>Выполняем <code>docker compose start celery-worker</code>. Накопившаяся задача обрабатывается.</li></ol>
+<p>Beat продолжает публиковать задачи, даже когда обработчики остановлены.</p>
+    <hr>
+
+    <h2>Подготовка опыта с параллельностью</h2>
+
+<p>Чтобы успеть увидеть выполнение, временно добавляем паузу в начало задачи:</p><pre class="language-python"><code>@celery_app.task
+def build_catalog_summary() -&gt; dict:
+    time.sleep(2)
+    # Далее остаётся прежний код функции
+</code></pre><pre class="language-powershell"><code>docker compose stop celery-beat
+docker compose restart celery-worker
+</code></pre>
+<p>На время опыта Beat остановлен. Сначала работаем с одним worker и -c 3: доступны три слота.</p>
+    <hr>
+
+    <h2>Партия задач</h2>
+
+<p>Открываем оболочку Celery, в которой задачи уже доступны по имени:</p><pre class="language-powershell"><code>docker compose exec celery-worker celery -A app.celery:celery_app shell
+</code></pre>
+<p>Публикуем 60 независимых сводок:</p><pre class="language-python"><code>for _ in range(60):
+    print(build_catalog_summary.delay().id)
+</code></pre>
+<p>После цикла нажимаем Enter ещё раз. В Flower наблюдаем выполнение, затем выходим из Python командой exit().</p>
+    <hr>
+
+    <h2>Три workers вместо одного</h2>
+<pre class="language-powershell"><code>docker compose up -d --scale celery-worker=3 celery-worker
+</code></pre><svg viewBox="0 0 920 340" role="img" aria-labelledby="queue-workers-title" style="width:100%;max-width:920px;height:auto">
+<title id="queue-workers-title">Пример распределения: задачи A, B и C из одной очереди выполняют разные workers. Каждую задачу получает один worker.</title>
+<defs><marker id="queue-workers-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#475569"/></marker></defs>
+<g fill="none" stroke="#475569" stroke-width="2" marker-end="url(#queue-workers-arrow)"><path d="M275 118H420V65H600"/><path d="M275 173H600"/><path d="M275 228H420V270H600"/></g>
+<g font-family="Arial,sans-serif" text-anchor="middle">
+<rect x="25" y="55" width="250" height="215" rx="8" fill="#fff7ed" stroke="#ea580c"/><text x="150" y="86" font-size="23">celery_imports</text>
+<rect x="55" y="100" width="190" height="35" rx="4" fill="white" stroke="#ea580c"/><text x="150" y="125" font-size="19">задача A</text>
+<rect x="55" y="155" width="190" height="35" rx="4" fill="white" stroke="#ea580c"/><text x="150" y="180" font-size="19">задача B</text>
+<rect x="55" y="210" width="190" height="35" rx="4" fill="white" stroke="#ea580c"/><text x="150" y="235" font-size="19">задача C</text>
+<rect x="600" y="30" width="270" height="70" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="735" y="59" font-size="22">worker 1</text><text x="735" y="85" font-size="18">выполняет A</text>
+<rect x="600" y="138" width="270" height="70" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="735" y="167" font-size="22">worker 2</text><text x="735" y="193" font-size="18">выполняет B</text>
+<rect x="600" y="235" width="270" height="70" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="735" y="264" font-size="22">worker 3</text><text x="735" y="290" font-size="18">выполняет C</text>
+</g></svg>
+<p>В Flower дожидаемся трёх online-workers и повторяем публикацию партии. С -c 3 у каждого суммарно доступны девять слотов вместо трёх. Сравниваем общее время и имена обработчиков.</p>
+<p>На схеме показан один возможный вариант. Каждую задачу получает один worker. Из-за предварительного резервирования задачи могут распределяться не поровну.</p>
+    <hr>
+
+    <h2>Возвращаем обычный запуск</h2>
+
+<p>Удаляем временную time.sleep(2) и возвращаем заданные в Compose три workers:</p><pre class="language-powershell"><code>docker compose up -d --scale celery-worker=3 celery-worker
+docker compose restart celery-worker
+docker compose start celery-beat
+</code></pre>
+<p>Если нужно больше процессов внутри одного worker, меняем -c 3 в его command. Изменённую команду применяем через docker compose up -d celery-worker.</p>
+    <hr>
+
+    <h2>Сводка каждое утро</h2>
+
+<p>Для ежедневного запуска добавляем после блока beat_schedule:</p><pre class="language-python" data-mode="daily-schedule"><code>celery_app.conf.timezone = &quot;UTC&quot;
+celery_app.conf.beat_schedule[&quot;catalog-summary&quot;][&quot;schedule&quot;] = crontab(hour=8, minute=0)
+</code></pre><pre class="language-powershell"><code>docker compose restart celery-beat
+</code></pre>
+<p>Теперь Beat публикует сводку в 08:00 UTC вместо минутного интервала. Для демонстрации оставляем вариант с 60.0.</p>
+    <hr>
+
+    <h2>Что проверить</h2>
+
+<ul><li>Сводка запускается автоматически и отражает изменения остатков.</li><li>При остановленном worker сообщения ждут в очереди.</li><li>Несколько workers обрабатывают разные задачи одной партии.</li><li>Beat запущен в одном экземпляре.</li></ul>
+<p>Если задача не выполняется, проверяем логи, имя app.celery.build_catalog_summary и перезапуск worker после правки кода.</p>
+<p>В следующей лекции разберём повторное выполнение и подтверждения обработки.</p>
+    <hr>
+
+    <h2>Официальные материалы</h2>
+
+<ul>
+<li><a href="https://docs.celeryq.dev/en/stable/userguide/periodic-tasks.html">Celery Beat: интервалы и crontab</a></li>
+<li><a href="https://docs.celeryq.dev/en/stable/userguide/workers.html">Celery: workers и concurrency</a></li>
+<li><a href="https://docs.docker.com/reference/cli/docker/compose/up/">Docker Compose: --scale</a></li>
+</ul>
+    <hr>
+
+  </db-content>
+</div>
+</body>
+</html>
