@@ -3,7 +3,7 @@ from typing import Annotated
 from fastapi import Depends, Path, Query, APIRouter
 from starlette import status
 
-from app.celery import import_products
+from app.tasks import import_products
 from app.dependencies._redis import RedisDep
 from app.dependencies.auth import CurrentUserDep, AdminUserDep
 from app.dependencies.db import SessionDep

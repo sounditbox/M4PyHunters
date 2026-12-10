@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="ru" class="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link href="https://super-dev-styles.github.io/website-assets/styles.css" rel="stylesheet">
+  <link href="https://super-dev-styles.github.io/website-assets/view.css" rel="stylesheet">
+  <link href="https://super-dev-styles.github.io/website-assets/slides.css" rel="stylesheet">
+  <script src="https://super-dev-styles.github.io/website-assets/slides.js" defer></script>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/themes/prism.min.css" rel="stylesheet">
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.css" rel="stylesheet">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/components/prism-core.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/autoloader/prism-autoloader.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/prism/1.29.0/plugins/line-numbers/prism-line-numbers.min.js"></script>
+  <title>Надёжность Celery: ошибки и повторные попытки</title>
+</head>
+<body>
+<div class="content lecture-content post-content">
+  <db-content>
+    <h1>Надёжность Celery: ошибки и повторные попытки</h1>
+    <p>Научим сводку каталога переживать временные сбои. Настроим retry и отдельную очередь для сообщений, которые не удалось обработать.</p>
+    <hr>
+
+    <h2>Проект после прошлой лекции</h2>
+    <svg viewBox="0 0 980 230" role="img" aria-labelledby="reliability-flow-title" style="width:100%;max-width:980px;height:auto">
+      <title id="reliability-flow-title">Beat публикует сводку в RabbitMQ. Worker читает PostgreSQL и сохраняет результат в Redis.</title>
+      <defs><marker id="reliability-flow-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#475569"/></marker></defs>
+      <g fill="none" stroke="#475569" stroke-width="2" marker-end="url(#reliability-flow-arrow)"><path d="M175 110H220"/><path d="M430 110H475"/><path d="M660 85H710V55H760"/><path d="M660 135H710V175H760"/></g>
+      <g font-family="Arial,sans-serif" text-anchor="middle">
+        <rect x="15" y="70" width="160" height="80" rx="8" fill="#faf5ff" stroke="#9333ea"/><text x="95" y="104" font-size="23">Beat</text><text x="95" y="131" font-size="17">каждую минуту</text>
+        <rect x="220" y="70" width="210" height="80" rx="8" fill="#fff7ed" stroke="#ea580c"/><text x="325" y="104" font-size="23">RabbitMQ</text><text x="325" y="131" font-size="17">celery_imports</text>
+        <rect x="475" y="70" width="185" height="80" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="567" y="104" font-size="23">Worker</text><text x="567" y="131" font-size="17">сводка каталога</text>
+        <rect x="760" y="15" width="200" height="80" rx="8" fill="#f8fafc" stroke="#64748b"/><text x="860" y="49" font-size="23">PostgreSQL</text><text x="860" y="76" font-size="17">товары</text>
+        <rect x="760" y="135" width="200" height="80" rx="8" fill="#fef2f2" stroke="#dc2626"/><text x="860" y="169" font-size="23">Redis</text><text x="860" y="196" font-size="17">результат</text>
+      </g>
+    </svg>
+    <p><code>build_catalog_summary</code> считает товары и позиции с нулевым остатком. <code>import_products</code> работает в той же очереди. Flower уже подключён.</p>
+    <p>Теперь представим, что во время расчёта сводки пропало соединение с базой.</p>
+    <hr>
+
+    <h2>Временные и постоянные ошибки</h2>
+    <table>
+      <tr><th>Ошибка</th><th>Пример</th><th>Действие</th></tr>
+      <tr><td>Временная</td><td>Обрыв соединения, недоступность сервиса</td><td>Повторить позже, ограничить число попыток</td></tr>
+      <tr><td>Постоянная</td><td>Неверный аргумент, ошибка в коде</td><td>Завершить задачу с ошибкой, исправить причину</td></tr>
+      <tr><td>Потеря процесса</td><td>Worker аварийно завершился</td><td>Поведение зависит от подтверждения сообщения</td></tr>
+    </table>
+    <p>Например, повтор не исправит отрицательный параметр или неверный пароль к базе.</p>
+    <hr>
+
+    <h2>Повторная попытка Celery</h2>
+    <svg viewBox="0 0 980 235" role="img" aria-labelledby="retry-timeline-title" style="width:100%;max-width:980px;height:auto">
+      <title id="retry-timeline-title">Пример без jitter: первая попытка падает, после двух секунд падает вторая, после следующих четырёх секунд третья завершается успешно. task_id сохраняется.</title>
+      <defs><marker id="retry-timeline-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#475569"/></marker></defs>
+      <g fill="none" stroke="#475569" stroke-width="2" marker-end="url(#retry-timeline-arrow)"><path d="M255 115H365"/><path d="M605 115H715"/></g>
+      <g font-family="Arial,sans-serif" text-anchor="middle">
+        <rect x="15" y="65" width="240" height="100" rx="8" fill="#fef2f2" stroke="#dc2626"/><text x="135" y="102" font-size="22">Попытка 1: ошибка</text><text x="135" y="135" font-size="18">request.retries = 0</text>
+        <text x="310" y="93" font-size="19">2 с</text>
+        <rect x="365" y="65" width="240" height="100" rx="8" fill="#fef2f2" stroke="#dc2626"/><text x="485" y="102" font-size="22">Попытка 2: ошибка</text><text x="485" y="135" font-size="18">request.retries = 1</text>
+        <text x="660" y="93" font-size="19">4 с</text>
+        <rect x="715" y="65" width="250" height="100" rx="8" fill="#f0fdf4" stroke="#16a34a"/><text x="840" y="102" font-size="22">Попытка 3: успех</text><text x="840" y="135" font-size="18">request.retries = 2</text>
+        <text x="490" y="215" font-size="21">Одна логическая задача — один task_id</text>
+      </g>
+    </svg>
+    <p>Celery публикует новое сообщение для следующей попытки. Декоратор <code>autoretry_for</code> делает это автоматически для выбранных исключений.</p>
+    <hr>
+
+    <h2>Задержка и предел повторов</h2>
+    <table>
+      <tr><th>Настройка</th><th>Смысл</th></tr>
+      <tr><td><code>max_retries=3</code></td><td>До трёх повторов после первого запуска: всего до четырёх попыток</td></tr>
+      <tr><td><code>retry_backoff=2</code></td><td>Растущие задержки: 2, 4, 8 секунд без jitter</td></tr>
+      <tr><td><code>retry_backoff_max=30</code></td><td>Верхняя граница задержки</td></tr>
+      <tr><td><code>retry_jitter=True</code></td><td>Случайная задержка от нуля до рассчитанной границы</td></tr>
+    </table>
+    <p>Jitter разводит повторы разных задач во времени. В демонстрации временно отключим его, чтобы интервалы было проще увидеть.</p>
+    <hr>
+
+    <h2>Безопасное повторное выполнение</h2>
+    <p><b>Идемпотентность</b> означает, что повтор той же операции не создаёт лишних побочных эффектов.</p>
+    <ul>
+      <li>Наша сводка только читает товары — её можно пересчитать. При изменении каталога числа тоже изменятся.</li>
+      <li>Импорт создаёт товары — повтор после успешного сохранения может создать дубликаты.</li>
+      <li>Одинаковый <code>task_id</code> сам по себе не блокирует повторную запись в PostgreSQL.</li>
+    </ul>
+    <p>В практике добавляем повторы только к сводке.</p>
+    <hr>
+
+    <h2>Подтверждение обработки: ACK</h2>
+    <p>ACK сообщает RabbitMQ, что доставленное сообщение можно удалить.</p>
+    <table>
+      <tr><th>Режим</th><th>Момент подтверждения</th></tr>
+      <tr><td>По умолчанию</td><td>До выполнения задачи</td></tr>
+      <tr><td><code>acks_late=True</code></td><td>После выполнения задачи</td></tr>
+    </table>
+    <p>Поздний ACK допускает повторную доставку при потере соединения с worker. Но при гибели дочернего процесса Celery по умолчанию всё равно подтверждает сообщение. Для этого случая есть отдельная настройка <code>reject_on_worker_lost</code>.</p>
+    <p>Поздний ACK не заменяет обработку обычных исключений через retry.</p>
+    <hr>
+
+    <h2>Retry, повторная доставка и DLQ</h2>
+    <svg viewBox="0 0 980 315" role="img" aria-labelledby="failure-paths-title" style="width:100%;max-width:980px;height:auto">
+      <title id="failure-paths-title">Celery retry создаёт новую попытку. RabbitMQ повторно доставляет неподтверждённое сообщение. При настроенном DLX отказ без requeue направляет сообщение в DLQ.</title>
+      <defs><marker id="failure-paths-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0,0 L8,4 L0,8 Z" fill="#475569"/></marker></defs>
+      <g fill="none" stroke="#475569" stroke-width="2" marker-end="url(#failure-paths-arrow)"><path d="M370 50H565"/><path d="M370 150H565"/><path d="M370 250H565"/><path d="M705 250H770"/></g>
+      <g font-family="Arial,sans-serif" text-anchor="middle">
+        <rect x="15" y="15" width="355" height="70" rx="8" fill="#eff6ff" stroke="#2563eb"/><text x="192" y="45" font-size="22">Ожидаемое исключение</text><text x="192" y="70" font-size="17">Celery retry</text>
+        <text x="467" y="35" font-size="17">новое сообщение</text>
+        <rect x="565" y="15" width="400" height="70" rx="8" fill="#eff6ff" stroke="#2563eb"/><text x="765" y="57" font-size="22">Следующая попытка</text>
+        <rect x="15" y="115" width="355" height="70" rx="8" fill="#fff7ed" stroke="#ea580c"/><text x="192" y="145" font-size="22">Потеря consumer до ACK</text><text x="192" y="170" font-size="17">RabbitMQ redelivery</text>
+        <text x="467" y="135" font-size="17">прежнее сообщение</text>
+        <rect x="565" y="115" width="400" height="70" rx="8" fill="#fff7ed" stroke="#ea580c"/><text x="765" y="157" font-size="22">Повторная доставка</text>
+        <rect x="15" y="215" width="355" height="70" rx="8" fill="#fef2f2" stroke="#dc2626"/><text x="192" y="245" font-size="22">Отказ без requeue</text><text x="192" y="270" font-size="17">при настроенном DLX</text>
+        <text x="467" y="235" font-size="17">dead lettering</text>
+        <rect x="565" y="215" width="140" height="70" rx="8" fill="#fef2f2" stroke="#dc2626"/><text x="635" y="257" font-size="23">DLX</text>
+        <rect x="770" y="215" width="195" height="70" rx="8" fill="#fef2f2" stroke="#dc2626"/><text x="867" y="257" font-size="23">DLQ</text>
+      </g>
+    </svg>
+    <p>DLQ хранит сообщения отдельно для разбора причины. Состояние <code>FAILURE</code> в Celery само по себе не отправляет сообщение в DLQ: нужны топология RabbitMQ и условие dead lettering.</p>
+    <p>Сначала проверим retry в существующей очереди. Затем направим сводку в <code>catalog_summary</code> и подключим <code>dlx → dlq</code>.</p>
+    <hr>
+
+    <h2>Таймауты</h2>
+    <table>
+      <tr><th>Уровень</th><th>Что ограничивает</th></tr>
+      <tr><td>Клиент БД или HTTP</td><td>Ожидание соединения или ответа внешнего сервиса</td></tr>
+      <tr><td>Celery soft time limit</td><td>Время задачи с возможностью обработать исключение</td></tr>
+      <tr><td>Celery hard time limit</td><td>Время задачи с принудительным завершением процесса</td></tr>
+    </table>
+    <p>Начинаем с таймаутов конкретной I/O-операции. Retry не поможет, пока текущая попытка бесконечно ждёт ответ.</p>
+    <p>Лимиты Celery зависят от ОС и pool. Их нельзя считать обычной отменой Python-функции.</p>
+    <hr>
+
+    <h2>Где искать причину сбоя</h2>
+    <table>
+      <tr><th>Инструмент</th><th>Что смотрим</th></tr>
+      <tr><td>Flower</td><td>Состояние задачи, аргументы, исключение и результат</td></tr>
+      <tr><td>Логи worker</td><td>task_id, сообщения retry и traceback</td></tr>
+      <tr><td>RabbitMQ Management</td><td>Ready, Unacked, consumers и очереди</td></tr>
+    </table>
+    <p>По <code>task_id</code> связываем попытки одной задачи. Номер попытки доступен как <code>self.request.retries + 1</code>.</p>
+    <p>Штатные логи Celery уже показывают повторы — отдельную систему логирования для демонстрации не добавляем.</p>
+    <hr>
+
+    <h2>Настройки и задачи в отдельных модулях</h2>
+    <p>В app/celery.py оставляем настройки Celery, очереди и расписание. В app/tasks.py переносим import_products, build_catalog_summary и settings = get_settings().</p>
+    <p>В app/celery.py указываем модуль задач:</p>
+    <pre class="language-python" data-mode="celery-application"><code>celery_app = Celery(
+    "products", broker=settings.rabbitmq_url, backend=settings.redis_url,
+    include=["app.tasks"],
+)
+</code></pre>
+    <p>В app/tasks.py используем celery_app из модуля настроек. Роутер товаров обращается к import_products из app.tasks; тесты подменяют app.tasks.settings.</p>
+    <hr>
+
+    <h2>Совместимость со старыми сообщениями</h2>
+    <p>После всех определений задач в app/tasks.py добавляем алиасы:</p>
+    <pre class="language-python" data-mode="legacy-task-aliases"><code>celery_app.tasks["app.celery.import_products"] = (
+    celery_app.tasks[import_products.name]
+)
+celery_app.tasks["app.celery.build_catalog_summary"] = (
+    celery_app.tasks[build_catalog_summary.name]
+)
+</code></pre>
+    <p>Новые сообщения используют имена app.tasks.*. Старые сообщения с app.celery.* будут обработаны теми же функциями, а не отвергнуты как неизвестные задачи.</p>
+    <hr>
+
+    <h2>Практика: сводка с повторными попытками</h2>
+    <p>В app/tasks.py меняем сводку; в app/celery.py настраиваем очереди. SQL-запрос, освобождение engine и расписание сохраняем.</p>
+    <ul>
+      <li>Добавим ограниченный autoretry.</li>
+      <li>Параметром зададим, сколько первых попыток завершатся ошибкой.</li>
+      <li>Проверим успех после повтора, исчерпание попыток и постоянную ошибку.</li>
+      <li>Настроим DLX/DLQ и проверим отклонённое сообщение в RabbitMQ.</li>
+    </ul>
+    <hr>
+
+    <h2>Исключение для демонстрации</h2>
+    <p>Перед задачей добавляем отдельный тип временной ошибки:</p>
+    <pre class="language-python" data-mode="demo-exception"><code>class TemporarySummaryError(Exception):
+    pass
+</code></pre>
+    <p>Его будем вызывать сами. Реальные ошибки соединения с SQLAlchemy представлены, в частности, классом <code>OperationalError</code>.</p>
+    <p>В учебном примере повторяем OperationalError ограниченное число раз. Причину всё равно проверяем: неверные настройки подключения тоже могут дать такую ошибку.</p>
+    <hr>
+
+    <h2>Декоратор и параметры задачи</h2>
+    <p>Заменяем декоратор и строку определения существующей функции:</p>
+    <pre class="language-python" data-mode="demo-header"><code>@celery_app.task(
+    bind=True,
+    autoretry_for=(OperationalError, TemporarySummaryError),
+    max_retries=3,
+    retry_backoff=2,
+    retry_backoff_max=30,
+    retry_jitter=False,
+    acks_late=True,
+)
+def build_catalog_summary(self, simulate_failures: int = 0) -&gt; dict:
+</code></pre>
+    <p><code>bind=True</code> передаёт объект задачи в self. При вызове через delay передавать self не нужно.</p>
+    <hr>
+
+    <h2>Управляемый сбой</h2>
+    <p>Вставляем в начало тела функции, перед созданием engine:</p>
+    <pre class="language-python" data-mode="demo-guard"><code>    if simulate_failures &lt; 0:
+        raise ValueError("simulate_failures must be non-negative")
+    if self.request.retries &lt; simulate_failures:
+        raise TemporarySummaryError("Database is temporarily unavailable")
+</code></pre>
+    <p>На первом запуске request.retries равен нулю. При simulate_failures=2 первые две попытки упадут, третья выполнит прежний SQL-запрос.</p>
+    <p>Отрицательный параметр вызывает ValueError. Его нет в autoretry_for, поэтому повторов не будет. Счётчики в глобальных переменных не нужны.</p>
+    <p>Чтобы успевать наблюдать задачу во Flower, перед условиями временно добавляем time.sleep(3). После демонстрации задержку удалим.</p>
+    <hr>
+
+    <h2>Запуск демонстрации</h2>
+    <p>Из корня проекта запускаем сервисы, останавливаем Beat на время ручных вызовов и перезапускаем workers после изменения кода:</p>
+    <pre class="language-powershell"><code>docker compose up -d --build app flower celery-worker
+docker compose stop celery-beat
+docker compose restart celery-worker
+docker compose logs -f celery-worker
+</code></pre>
+    <p>В другом терминале открываем Celery shell — зарегистрированные задачи в нём уже доступны:</p>
+    <pre class="language-powershell"><code>docker compose exec celery-worker celery -A app.celery:celery_app shell
+</code></pre>
+    <p>Flower: <a href="http://127.0.0.1:5555">127.0.0.1:5555</a>. Схема базы уже подготовлена на прошлой лекции.</p>
+    <hr>
+
+    <h2>Успех после двух сбоев</h2>
+    <p>В Celery shell:</p>
+    <pre class="language-python" data-mode="shell-success"><code>job = build_catalog_summary.delay(simulate_failures=2)
+print(job.id)
+print(job.get(timeout=60))
+print(job.state)
+</code></pre>
+    <p>В логах будут два retry с задержками 2 и 4 секунды. Затем получим словарь с total и out_of_stock, итоговое состояние — SUCCESS.</p>
+    <p>Во Flower ищем задачу по напечатанному id. Промежуточный RETRY быстро сменяется следующим состоянием; последовательность удобно смотреть в логах.</p>
+    <hr>
+
+    <h2>Предел повторов</h2>
+    <pre class="language-python" data-mode="shell-exhausted"><code>job = build_catalog_summary.delay(simulate_failures=5)
+print(job.id)
+print(job.get(timeout=60, propagate=False))
+print(job.state)
+</code></pre>
+    <p>Получим четыре неуспешных запуска: первый и три повтора. После задержек 2, 4 и 8 секунд задача завершится в FAILURE.</p>
+    <p><code>propagate=False</code> возвращает объект исключения вместо выброса ошибки в shell. Оно не превращает задачу в успешную.</p>
+    <hr>
+
+    <h2>Постоянная ошибка без повтора</h2>
+    <pre class="language-python" data-mode="shell-permanent"><code>job = build_catalog_summary.delay(simulate_failures=-1)
+print(job.id)
+print(job.get(timeout=60, propagate=False))
+print(job.state)
+</code></pre>
+    <p>Увидим ValueError и FAILURE после одного запуска. В логах не должно быть retry для этого task_id.</p>
+    <table>
+      <tr><th>simulate_failures</th><th>Запуски</th><th>Результат</th></tr>
+      <tr><td>0</td><td>1</td><td>SUCCESS</td></tr>
+      <tr><td>2</td><td>3</td><td>SUCCESS</td></tr>
+      <tr><td>5</td><td>4</td><td>FAILURE</td></tr>
+      <tr><td>-1</td><td>1</td><td>FAILURE без retry</td></tr>
+    </table>
+    <hr>
+
+    <h2>DLX и очередь для ошибок</h2>
+    <p>В app/celery.py после создания celery_app добавляем объекты Kombu:</p>
+    <pre class="language-python" data-mode="dead-letter-topology"><code>DLX = Exchange("dlx", type="direct", durable=True)
+DLQ = Queue(
+    "dlq",
+    exchange=DLX,
+    routing_key="failed",
+    durable=True,
+)
+</code></pre>
+    <p>DLX — обычный exchange. Очередь dlq привязана к нему ключом failed. Она хранит сообщения для разбора причины.</p>
+    <hr>
+
+    <h2>Рабочая очередь сводки</h2>
+    <p>Следом описываем новую очередь:</p>
+    <pre class="language-python" data-mode="summary-queue"><code>summary_queue = Queue(
+    "catalog_summary",
+    exchange=Exchange("catalog_summary", type="direct", durable=True),
+    routing_key="catalog_summary",
+    durable=True,
+    queue_arguments={
+        "x-dead-letter-exchange": "dlx",
+        "x-dead-letter-routing-key": "failed",
+    },
+)
+</code></pre>
+    <p>Эти аргументы указывают RabbitMQ, куда отправлять отклонённые сообщения. Существующую celery_imports оставляем для импорта товаров.</p>
+    <p>Создаём новую очередь, чтобы не менять аргументы уже существующей. Для дальнейшего изменения DLX у работающих очередей RabbitMQ также поддерживает policies.</p>
+    <hr>
+
+    <h2>Маршрут сводки и объявление DLQ</h2>
+    <p>После объектов очередей добавляем настройки:</p>
+    <pre class="language-python" data-mode="summary-routing"><code>celery_app.conf.task_queues = (Queue("celery_imports"), summary_queue)
+celery_app.conf.task_routes = {
+    "app.tasks.build_catalog_summary": {
+        "queue": "catalog_summary",
+        "declare": (summary_queue, DLQ),
+    },
+}
+</code></pre>
+    <p>В существующем beat_schedule имя задачи также меняем на app.tasks.build_catalog_summary.</p>
+    <p>Перед отправкой сводки declare создаёт рабочую очередь, DLQ и их exchanges с привязками. Получатель ошибок уже существует к моменту обработки сообщения.</p>
+    <p>Workers читают очереди из task_queues. Очередь dlq туда не добавляем: иначе worker снова заберёт ошибочное сообщение. Команду worker в Compose менять не нужно.</p>
+    <hr>
+
+    <h2>Явный отказ без повторной доставки</h2>
+    <p>В начале build_catalog_summary заменяем прежнюю проверку аргумента. Остальное тело функции сохраняем:</p>
+    <pre class="language-python" data-mode="reject-guard"><code>    if simulate_failures &lt; 0:
+        raise Reject("simulate_failures must be non-negative", requeue=False)
+    if self.request.retries &lt; simulate_failures:
+        raise TemporarySummaryError("Database is temporarily unavailable")
+</code></pre>
+    <p><code>Reject</code> отклоняет сообщение. При requeue=False RabbitMQ направит его через dlx в dlq. Для этого в декораторе уже включён acks_late=True.</p>
+    <p>Reject не входит в autoretry_for. Значение requeue=True вернуло бы сообщение в рабочую очередь и могло бы создать бесконечный цикл.</p>
+    <p>В декоратор сводки добавляем acks_on_failure=False. Теперь и обычное исключение после исчерпания повторов будет отклонено без requeue и направлено в DLQ.</p>
+    <hr>
+
+    <h2>Отправляем сообщение в DLQ</h2>
+    <p>Выходим из прежнего shell командой exit(). Перезапускаем процессы, чтобы они прочитали настройки очередей:</p>
+    <pre class="language-powershell"><code>docker compose restart app celery-worker flower
+docker compose exec celery-worker celery -A app.celery:celery_app shell
+</code></pre>
+    <p>В новом Celery shell вызываем сводку с отрицательным параметром:</p>
+    <pre class="language-python" data-mode="shell-reject"><code>job = build_catalog_summary.delay(simulate_failures=-1)
+print(job.id)
+</code></pre>
+    <p>Beat пока остановлен. В логах worker ищем этот task_id и отказ с requeue=False. Доставку в DLQ проверяем в самом RabbitMQ.</p>
+    <hr>
+
+    <h2>Проверяем сообщение в RabbitMQ</h2>
+    <p>Открываем <a href="http://127.0.0.1:15672">RabbitMQ Management</a>, входим как products / products и переходим в Queues and Streams → dlq.</p>
+    <ul>
+      <li>После вызова Ready в dlq увеличивается на один, Consumers равен нулю.</li>
+      <li>Через Get messages смотрим сообщение с режимом возврата в очередь: Ack Mode = Nack message requeue true.</li>
+      <li>В headers поле id совпадает с напечатанным task_id.</li>
+      <li>В x-death указаны reason = rejected и queue = catalog_summary.</li>
+    </ul>
+    <pre class="language-powershell"><code>docker compose exec rabbitmq rabbitmqctl list_queues name messages_ready consumers
+</code></pre>
+    <p>Повторять сообщение из DLQ следует после исправления причины. В этой демонстрации его можно оставить для изучения.</p>
+    <hr>
+
+    <h2>Ручная обработка сообщений из DLQ</h2>
+    <p>В app/tasks.py добавляем отдельную задачу. Она читает сообщения, но не запускает их повторно:</p>
+    <pre class="language-python" data-mode="dlq-processor-start"><code>@celery_app.task
+def process_dlq(max_messages: int = 100) -&gt; dict:
+    """Notify the developer about rejected tasks without executing them again."""
+    if max_messages &lt;= 0:
+        raise ValueError("max_messages must be positive")
+
+    processed = 0
+    with celery_app.connection_for_read() as connection:
+        with connection.channel() as channel:
+            queue = DLQ(channel)
+            queue.declare()
+            for _ in range(max_messages):
+                message = queue.get(no_ack=False, accept=["json"])
+                if message is None:
+                    break
+</code></pre>
+    <p>В app/tasks.py используем DLQ из модуля настроек. За один вызов обрабатываем не больше max_messages сообщений.</p>
+    <hr>
+
+    <h2>Уведомление и подтверждение сообщения</h2>
+    <p>Продолжаем тело цикла process_dlq:</p>
+    <pre class="language-python" data-mode="dlq-processor-finish"><code>                try:
+                    headers = message.headers
+                    print(
+                        "[DLQ] Developer notification: "
+                        f"task={headers.get('task')}, id={headers.get('id')}, "
+                        f"x-death={headers.get('x-death', [])!r}, "
+                        f"payload={message.payload!r}",
+                        flush=True,
+                    )
+                except Exception:
+                    message.reject(requeue=True)
+                    raise
+                message.ack()
+                processed += 1
+    return {"processed": processed}
+</code></pre>
+    <p>В учебном примере уведомление — запись в лог worker. После успешной записи ACK удаляет сообщение из DLQ. Если запись не удалась, сообщение возвращается в очередь.</p>
+    <hr>
+
+    <h2>Запускаем обработку DLQ вручную</h2>
+    <p>Перезапускаем workers и заново открываем Celery shell. После просмотра сообщения в RabbitMQ вызываем:</p>
+    <pre class="language-python" data-mode="shell-process-dlq"><code>job = process_dlq.delay(max_messages=10)
+print(job.get(timeout=60))
+</code></pre>
+    <p>В логах увидим имя и id отклонённой задачи. Число Ready в dlq уменьшится на количество обработанных сообщений. Повторный вызов на пустой очереди вернёт {"processed": 0}.</p>
+    <p>Это ручной разбор сообщений с удалением после записи в лог. Автоматический повтор исходной задачи здесь не выполняется.</p>
+    <hr>
+
+    <h2>Оставляем обработку реальных сбоев</h2>
+    <p>После демонстрации удаляем TemporarySummaryError, time.sleep(3) и оба условия с simulate_failures. Возвращаем прежнюю сигнатуру; SQL-запрос и finally остаются:</p>
+    <pre class="language-python" data-mode="final-header"><code>@celery_app.task(
+    autoretry_for=(OperationalError,),
+    max_retries=3,
+    retry_backoff=2,
+    retry_backoff_max=30,
+    retry_jitter=True,
+    acks_late=True,
+    acks_on_failure=False,
+)
+def build_catalog_summary() -&gt; dict:
+</code></pre>
+    <p>Jitter снова включён. Для Celery 5.7 из текущего uv.lock настройка acks_on_failure=False отклоняет окончательно упавшую задачу без requeue. Поэтому ошибка БД после исчерпания повторов тоже попадёт в dlq.</p>
+    <p>Настройки очередей, маршрут и алиасы оставляем. Демонстрационные исключение и проверки удаляем; импорт товаров не изменяем.</p>
+    <hr>
+
+    <h2>Возвращаем расписание</h2>
+    <p>Выходим из shell командой exit(). После удаления демонстрационного кода перезапускаем workers и запускаем Beat:</p>
+    <pre class="language-powershell"><code>docker compose restart celery-worker
+docker compose up -d celery-beat
+docker compose logs -f celery-worker celery-beat
+</code></pre>
+    <p>Beat продолжает вызывать сводку без аргументов. В Flower проверяем очередной успешный запуск по расписанию.</p>
+    <hr>
+
+    <h2>Что проверить</h2>
+    <ul>
+      <li>После двух временных сбоев получаем корректную сводку.</li>
+      <li>Все попытки одной задачи сохраняют task_id.</li>
+      <li>Предел повторов соблюдается, ValueError не повторяется.</li>
+      <li>Понимаем различие retry, повторной доставки и DLQ.</li>
+      <li>Отклонённое сообщение лежит в dlq, его id и x-death проверены.</li>
+      <li>Workers читают celery_imports и catalog_summary, у dlq нет consumers.</li>
+      <li>Демонстрационный код удалён, расписание снова работает.</li>
+    </ul>
+    <hr>
+
+    <h2>Официальные материалы</h2>
+    <ul>
+      <li><a href="https://docs.celeryq.dev/en/stable/userguide/tasks.html#retrying">Celery: повторные попытки</a></li>
+      <li><a href="https://docs.celeryq.dev/en/stable/faq.html#should-i-use-retry-or-acks-late">Celery: retry и поздний ACK</a></li>
+      <li><a href="https://docs.celeryq.dev/en/stable/userguide/workers.html#time-limits">Celery: ограничения времени</a></li>
+      <li><a href="https://docs.celeryq.dev/en/stable/userguide/tasks.html#reject">Celery: Reject</a></li>
+      <li><a href="https://docs.celeryq.dev/en/stable/userguide/routing.html#manual-routing">Celery: маршрутизация задач</a></li>
+      <li><a href="https://docs.celeryq.dev/en/stable/userguide/configuration.html#task-acks-on-failure">Celery: подтверждение при ошибке</a></li>
+      <li><a href="https://www.rabbitmq.com/docs/dlx">RabbitMQ: Dead Letter Exchanges</a></li>
+      <li><a href="https://docs.sqlalchemy.org/en/21/errors.html#operationalerror">SQLAlchemy: OperationalError</a></li>
+    </ul>
+    <hr>
+  </db-content>
+</div>
+</body>
+</html>

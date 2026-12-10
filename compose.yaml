@@ -88,7 +88,6 @@ services:
 
   celery-worker:
     <<: *app
-    scale: 3
     command: >
       celery -A app.celery:celery_app worker -l info -E -c 3
 

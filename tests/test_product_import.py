@@ -8,7 +8,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session, select
 from starlette.testclient import TestClient
 
-from app.celery import import_products
+from app.tasks import import_products
 from app.core.config import Settings
 from app.main import create_app
 from app.models import Product, User
@@ -22,7 +22,7 @@ def import_client(database_url, migrate_database, monkeypatch):
         secret_key="x" * 64, admin_password="admin-pass", user_password="user-pass",
         mongodb_url=None, redis_url=None, rabbitmq_url=None,
     )
-    monkeypatch.setattr("app.celery.settings", settings)
+    monkeypatch.setattr("app.tasks.settings", settings)
     with TestClient(create_app(settings)) as client:
         yield client
 
@@ -113,7 +113,7 @@ def test_import_rolls_back_on_sql_failure_and_disposes_engine(
     import_client, import_admin_id, monkeypatch,
 ):
     engine = import_client.app.state.engine
-    monkeypatch.setattr("app.celery.create_database_engine", lambda _: engine)
+    monkeypatch.setattr("app.tasks.create_database_engine", lambda _: engine)
     dispose = MagicMock(wraps=engine.dispose)
     monkeypatch.setattr(engine, "dispose", dispose)
 
